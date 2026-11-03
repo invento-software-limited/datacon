@@ -472,3 +472,67 @@ def execute_conversion_task(data_converter_doc: str):
 	doc = frappe.get_doc("Data Converter", data_converter_doc)
 	doc.run_conversion_process()
 	frappe.db.commit()
+
+
+@frappe.whitelist()
+def browse_server_directory(target_path: str = ""):
+	"""
+	Interactive server directory navigator for folder selection.
+	Returns subdirectories, parent directory, and PDF counts.
+	"""
+	if not target_path or not os.path.exists(target_path):
+		target_path = frappe.get_site_path("private", "files")
+		if not os.path.exists(target_path):
+			target_path = frappe.get_site_path()
+
+	target_path = os.path.abspath(target_path)
+	parent_path = os.path.dirname(target_path) if target_path not in ("/", "") else None
+
+	subdirs = []
+	pdf_count_here = len(glob.glob(os.path.join(target_path, "*.pdf")))
+
+	try:
+		entries = sorted(os.scandir(target_path), key=lambda e: e.name.lower())
+		for e in entries:
+			try:
+				if e.is_dir(follow_symlinks=False) and not e.name.startswith("."):
+					sub_pdfs = len(glob.glob(os.path.join(e.path, "*.pdf")))
+					subdirs.append({
+						"name": e.name,
+						"path": e.path,
+						"pdf_count": sub_pdfs,
+					})
+			except (PermissionError, OSError):
+				continue
+	except (PermissionError, OSError) as err:
+		return {"error": str(err), "current_path": target_path}
+
+	return {
+		"current_path": target_path,
+		"parent_path": parent_path,
+		"pdf_count_current": pdf_count_here,
+		"directories": subdirs,
+	}
+
+
+@frappe.whitelist()
+def prepare_folder_upload(folder_name: str = ""):
+	"""Creates a dedicated target directory on the server for receiving folder PDF uploads."""
+	clean_name = "".join(c for c in (folder_name or "uploaded_folder") if c.isalnum() or c in ("-", "_", " ")).strip()
+	ts = int(time.time())
+	folder_path = frappe.get_site_path("private", "files", "datacon_folders", f"{clean_name}_{ts}")
+	os.makedirs(folder_path, exist_ok=True)
+	return {"folder_path": folder_path}
+
+
+@frappe.whitelist()
+def save_uploaded_folder_file(target_folder: str, file_name: str, content_base64: str):
+	"""Saves a single file from the browser folder picker into the target directory."""
+	import base64
+	if not os.path.exists(target_folder):
+		os.makedirs(target_folder, exist_ok=True)
+	file_path = os.path.join(target_folder, os.path.basename(file_name))
+	file_bytes = base64.b64decode(content_base64)
+	with open(file_path, "wb") as f:
+		f.write(file_bytes)
+	return {"file_path": file_path, "size": len(file_bytes)}

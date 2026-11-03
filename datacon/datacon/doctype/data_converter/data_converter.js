@@ -469,10 +469,286 @@ frappe.ui.form.on("Data Converter", {
 			frm.reload_doc();
 		});
 
+		// Folder selection options
+		frm.add_custom_button(__("Browse Server Folder"), () => {
+			show_folder_browser(frm);
+		}, __("Select Folder"));
+
+		frm.add_custom_button(__("Upload Local Folder"), () => {
+			trigger_local_folder_picker(frm);
+		}, __("Select Folder"));
+
 		if (frm.doc.primary_output_file) {
 			frm.add_custom_button(__("Download Output File"), () => {
 				window.open(frm.doc.primary_output_file, "_blank");
 			}).addClass("btn-success");
 		}
+
+		// Inject quick action buttons under server_file_path input
+		setup_folder_quick_buttons(frm);
 	}
 });
+
+function setup_folder_quick_buttons(frm) {
+	const field = frm.fields_dict.server_file_path;
+	if (!field || !field.$wrapper) return;
+
+	field.$wrapper.find(".datacon-folder-btns").remove();
+	const btn_bar = $(`
+		<div class="datacon-folder-btns" style="margin-top: 6px; display: flex; gap: 8px; flex-wrap: wrap;">
+			<button type="button" class="btn btn-xs btn-default btn-browse-folder" style="font-size: 11px; font-weight: 600;">
+				<i class="fa fa-folder-open text-warning" style="margin-right: 4px;"></i> ${__("Browse Server Folder")}
+			</button>
+			<button type="button" class="btn btn-xs btn-default btn-upload-folder" style="font-size: 11px; font-weight: 600;">
+				<i class="fa fa-upload text-primary" style="margin-right: 4px;"></i> ${__("Select Local Folder (All PDFs)")}
+			</button>
+		</div>
+	`);
+
+	btn_bar.find(".btn-browse-folder").on("click", () => show_folder_browser(frm));
+	btn_bar.find(".btn-upload-folder").on("click", () => trigger_local_folder_picker(frm));
+	field.$wrapper.append(btn_bar);
+}
+
+function show_folder_browser(frm, start_path) {
+	const d = new frappe.ui.Dialog({
+		title: __("Select Server Folder with PDFs"),
+		size: "large",
+		fields: [
+			{
+				fieldtype: "HTML",
+				fieldname: "browser_html"
+			}
+		],
+		primary_action_label: __("Select Current Folder"),
+		primary_action: function() {
+			if (d._current_path) {
+				frm.set_value("server_file_path", d._current_path);
+				d.hide();
+				frappe.show_alert({
+					message: __("Selected folder: {0} ({1} PDFs found)", [d._current_path, d._pdf_count || 0]),
+					indicator: "green"
+				});
+				render_data_preview(frm);
+			}
+		}
+	});
+
+	function load_path(target_path) {
+		const $wrapper = d.get_field("browser_html").$wrapper;
+		$wrapper.html(`
+			<div style="padding: 24px; text-align: center; color: var(--text-muted, #64748b);">
+				<i class="fa fa-spinner fa-spin" style="font-size: 20px; color: var(--primary, #097C52); margin-bottom: 8px;"></i>
+				<div>${__("Reading server directory...")}</div>
+			</div>
+		`);
+
+		frappe.call({
+			method: "datacon.datacon.doctype.data_converter.data_converter.browse_server_directory",
+			args: { target_path: target_path || "" },
+			callback: function(r) {
+				const res = r.message || {};
+				if (res.error) {
+					$wrapper.html(`<div class="alert alert-danger" style="margin: 10px 0;">${frappe.utils.escape_html(res.error)}</div>`);
+					return;
+				}
+
+				d._current_path = res.current_path;
+				d._pdf_count = res.pdf_count_current;
+
+				let breadcrumb = `
+					<div style="margin-bottom: 12px; padding: 8px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; font-weight: 600; font-size: 12px; color: #1e293b; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+						<div style="word-break: break-all;">
+							<i class="fa fa-folder-open text-warning" style="margin-right: 6px;"></i> ${frappe.utils.escape_html(res.current_path)}
+						</div>
+						<span class="badge badge-success" style="font-size: 11px;">${res.pdf_count_current} PDFs in this directory</span>
+					</div>
+				`;
+
+				let nav_btns = `<div style="margin-bottom: 10px; display: flex; gap: 8px;">`;
+				if (res.parent_path) {
+					nav_btns += `
+						<button type="button" class="btn btn-xs btn-default btn-dir-up" data-path="${frappe.utils.escape_html(res.parent_path)}">
+							<i class="fa fa-arrow-up"></i> ${__("Up to Parent Folder")}
+						</button>
+					`;
+				}
+				nav_btns += `</div>`;
+
+				let list_html = `<div style="max-height: 320px; overflow-y: auto; border: 1px solid var(--border-color, #e2e8f0); border-radius: 6px;">`;
+				if (!res.directories || res.directories.length === 0) {
+					list_html += `<div style="padding: 20px; color: var(--text-muted, #94a3b8); text-align: center;">${__("No subdirectories found.")}</div>`;
+				} else {
+					list_html += `<table class="table table-hover table-sm" style="margin: 0;"><tbody>`;
+					res.directories.forEach(dir => {
+						const pdf_badge = dir.pdf_count > 0
+							? `<span class="badge badge-success" style="font-size: 10px; font-weight: 600;">${dir.pdf_count} PDFs</span>`
+							: `<span class="badge badge-light" style="font-size: 10px; color: #94a3b8;">0 PDFs</span>`;
+
+						list_html += `
+							<tr style="cursor: pointer;" class="dir-row" data-path="${frappe.utils.escape_html(dir.path)}">
+								<td style="width: 32px; text-align: center; vertical-align: middle;"><i class="fa fa-folder text-warning" style="font-size: 14px;"></i></td>
+								<td style="vertical-align: middle;"><b>${frappe.utils.escape_html(dir.name)}</b></td>
+								<td style="width: 100px; text-align: right; vertical-align: middle;">${pdf_badge}</td>
+								<td style="width: 75px; text-align: right; vertical-align: middle;">
+									<button type="button" class="btn btn-xs btn-primary btn-select-dir" data-path="${frappe.utils.escape_html(dir.path)}" data-count="${dir.pdf_count}" style="font-weight: 600; padding: 2px 8px;">
+										${__("Select")}
+									</button>
+								</td>
+							</tr>
+						`;
+					});
+					list_html += `</tbody></table>`;
+				}
+				list_html += `</div>`;
+
+				$wrapper.html(breadcrumb + nav_btns + list_html);
+
+				$wrapper.find(".btn-dir-up").on("click", function() {
+					load_path($(this).data("path"));
+				});
+
+				$wrapper.find(".dir-row").on("click", function(e) {
+					if ($(e.target).closest(".btn-select-dir").length) return;
+					load_path($(this).data("path"));
+				});
+
+				$wrapper.find(".btn-select-dir").on("click", function(e) {
+					e.stopPropagation();
+					const sel_path = $(this).data("path");
+					const count = $(this).data("count");
+					frm.set_value("server_file_path", sel_path);
+					d.hide();
+					frappe.show_alert({
+						message: __("Selected folder: {0} ({1} PDFs found)", [sel_path, count]),
+						indicator: "green"
+					});
+					render_data_preview(frm);
+				});
+			}
+		});
+	}
+
+	d.show();
+	load_path(start_path || frm.doc.server_file_path || "");
+}
+
+function trigger_local_folder_picker(frm) {
+	let $input = $("#datacon_folder_input");
+	if (!$input.length) {
+		$input = $('<input type="file" id="datacon_folder_input" webkitdirectory directory multiple accept=".pdf" style="display:none;">');
+		$("body").append($input);
+	}
+
+	$input.off("change").on("change", function(e) {
+		const all_files = Array.from(e.target.files);
+		const pdf_files = all_files.filter(f => f.name.toLowerCase().endsWith(".pdf"));
+
+		if (pdf_files.length === 0) {
+			frappe.msgprint(__("No .pdf files were found in the chosen folder."));
+			return;
+		}
+
+		const sample_rel = pdf_files[0].webkitRelativePath || "";
+		const folder_name = sample_rel.split("/")[0] || "job_card_folder";
+
+		frappe.confirm(
+			__("Selected folder: <b>{0}</b><br>Found <b>{1}</b> PDF file(s).<br><br>Upload to server and configure for conversion?", [
+				frappe.utils.escape_html(folder_name),
+				pdf_files.length
+			]),
+			() => {
+				upload_folder_files_stream(frm, folder_name, pdf_files);
+			}
+		);
+	});
+
+	$input.val("");
+	$input.trigger("click");
+}
+
+function upload_folder_files_stream(frm, folder_name, files) {
+	const progress_dialog = new frappe.ui.Dialog({
+		title: __("Uploading PDF Folder to Server"),
+		fields: [
+			{
+				fieldtype: "HTML",
+				fieldname: "progress_html"
+			}
+		]
+	});
+	progress_dialog.no_cancel();
+	progress_dialog.show();
+
+	frappe.call({
+		method: "datacon.datacon.doctype.data_converter.data_converter.prepare_folder_upload",
+		args: { folder_name: folder_name },
+		callback: async function(r) {
+			const target_folder = r.message && r.message.folder_path;
+			if (!target_folder) {
+				progress_dialog.hide();
+				frappe.msgprint(__("Failed to create folder on server."));
+				return;
+			}
+
+			let uploaded_count = 0;
+			const total_count = files.length;
+
+			function update_progress() {
+				const pct = Math.round((uploaded_count / total_count) * 100);
+				progress_dialog.get_field("progress_html").$wrapper.html(`
+					<div style="padding: 10px 0;">
+						<div style="margin-bottom: 8px; font-size: 13px; font-weight: 600; color: #334155;">
+							${__("Uploading files: {0} of {1} ({2}%)", [uploaded_count, total_count, pct])}
+						</div>
+						<div class="progress" style="height: 16px; border-radius: 8px;">
+							<div class="progress-bar progress-bar-striped progress-bar-animated" style="width: ${pct}%; background: #097C52;">${pct}%</div>
+						</div>
+					</div>
+				`);
+			}
+
+			update_progress();
+
+			for (let i = 0; i < files.length; i++) {
+				const file = files[i];
+				try {
+					const base64_content = await read_file_as_base64(file);
+					await frappe.call({
+						method: "datacon.datacon.doctype.data_converter.data_converter.save_uploaded_folder_file",
+						args: {
+							target_folder: target_folder,
+							file_name: file.name,
+							content_base64: base64_content
+						}
+					});
+					uploaded_count++;
+					update_progress();
+				} catch (err) {
+					console.error("Upload failed for:", file.name, err);
+				}
+			}
+
+			progress_dialog.hide();
+			frm.set_value("server_file_path", target_folder);
+			frappe.show_alert({
+				message: __("Successfully uploaded {0} PDFs into folder!", [uploaded_count]),
+				indicator: "green"
+			}, 7);
+			render_data_preview(frm);
+		}
+	});
+}
+
+function read_file_as_base64(file) {
+	return new Promise((resolve, reject) => {
+		const reader = new FileReader();
+		reader.onload = () => {
+			const res = reader.result;
+			const base64 = res.split(",")[1];
+			resolve(base64);
+		};
+		reader.onerror = error => reject(error);
+		reader.readAsDataURL(file);
+	});
+}

@@ -11,7 +11,19 @@ import frappe
 from frappe.tests import IntegrationTestCase
 from datacon.exporter import CheckinExporter
 from datacon.importer import BulkCheckinImporter
-from datacon.parser import JobCardParser, normalize_date, normalize_datetime
+from datacon.parser import (
+	JobCardParser,
+	format_date_system,
+	format_datetime_system,
+	format_time_system,
+	normalize_date,
+	normalize_datetime,
+)
+from datacon.datacon.doctype.data_converter.data_converter import (
+	browse_server_directory,
+	prepare_folder_upload,
+	save_uploaded_folder_file,
+)
 
 
 def create_sample_job_card_pdf(file_path: str, pages_count: int = 1):
@@ -138,7 +150,7 @@ class TestDataConParser(IntegrationTestCase):
 		headers = [cell.value for cell in ws[1]]
 		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
 		row2 = [cell.value for cell in ws[2]]
-		self.assertEqual(row2[:4], ["FKCOFF00038", "IN", "2026-09-01 07:56:13", "Test-JobCard-Parser"])
+		self.assertEqual(row2[:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
 		wb.close()
 
 	def test_csv_export(self):
@@ -156,7 +168,7 @@ class TestDataConParser(IntegrationTestCase):
 		with open(files[0], "r", encoding="utf-8") as f:
 			reader = list(csv.reader(f))
 			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
-			self.assertEqual(reader[1][:4], ["FKCOFF00038", "IN", "2026-09-01 07:56:13", "Test-JobCard-Parser"])
+			self.assertEqual(reader[1][:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
 			self.assertEqual(len(reader), 91)  # 1 header + 90 rows
 
 	def test_bulk_db_import_and_deduplication(self):
@@ -239,7 +251,7 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(row2[1], "MD SIRAZUL ISLAM")
 		self.assertEqual(row2[2], "ACCOUNTS")
 		self.assertEqual(row2[3], "OFFICER")
-		self.assertEqual(row2[6], "01/09/26")
+		self.assertEqual(row2[6], format_date_system("01/09/26"))
 		self.assertEqual(row2[14], "Present")
 		wb.close()
 
@@ -266,7 +278,7 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(len(headers), 4)
 
 		row2 = [cell.value for cell in ws[2]]
-		self.assertEqual(row2, ["FKCOFF00038", "MD SIRAZUL ISLAM", "01/09/26", "Present"])
+		self.assertEqual(row2, ["FKCOFF00038", "MD SIRAZUL ISLAM", format_date_system("01/09/26"), "Present"])
 		wb.close()
 
 	def test_data_converter_doctype(self):
@@ -302,5 +314,37 @@ class TestDataConParser(IntegrationTestCase):
 		finally:
 			converter.delete()
 			frappe.db.commit()
+
+	def test_system_date_and_time_formatting(self):
+		# Verify format_date_system and format_datetime_system match Frappe system settings
+		self.assertEqual(format_date_system("01/09/26"), frappe.utils.format_date("2026-09-01"))
+		self.assertEqual(format_date_system("2026-09-01"), frappe.utils.format_date("2026-09-01"))
+		self.assertEqual(format_date_system("01-NOV-15"), frappe.utils.format_date("2015-11-01"))
+		self.assertEqual(
+			format_datetime_system("01/09/26 07:56:13"),
+			frappe.utils.format_datetime("2026-09-01 07:56:13")
+		)
+		self.assertEqual(
+			format_datetime_system("2026-09-01 07:56:13"),
+			frappe.utils.format_datetime("2026-09-01 07:56:13")
+		)
+
+	def test_folder_browsing_and_upload(self):
+		# Test server folder browsing API
+		res = browse_server_directory(self.temp_dir)
+		self.assertEqual(res["current_path"], os.path.abspath(self.temp_dir))
+		self.assertGreaterEqual(res["pdf_count_current"], 1)
+
+		# Test folder upload preparation and save
+		prep = prepare_folder_upload("test_batch_folder")
+		self.assertTrue(os.path.exists(prep["folder_path"]))
+
+		saved = save_uploaded_folder_file(
+			target_folder=prep["folder_path"],
+			file_name="uploaded_sample.pdf",
+			content_base64="JVBERi0xLjQKJcTl8uXrCg==",  # minimal PDF header base64
+		)
+		self.assertTrue(os.path.exists(saved["file_path"]))
+		self.assertGreater(saved["size"], 0)
 
 

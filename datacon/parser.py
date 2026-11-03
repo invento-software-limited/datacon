@@ -12,13 +12,13 @@ RE_COMPANY = re.compile(r"Farseeing\s+Knit\s+Composite\s+Ltd\.", re.IGNORECASE)
 RE_REPORT_DATE = re.compile(r"Report\s*Date\s*[:：]?\s*([A-Za-z]{3,}\s*,\s*\d{2,4})", re.IGNORECASE)
 RE_PRINT_DATE = re.compile(r"Print\s*Date\s*[:：]?\s*(\d{1,2}/\d{1,2}/\d{2,4})", re.IGNORECASE)
 
-# Timestamp pattern: matches both "01/09/26 07:56:13" and "01/09/2607:56:13"
+# Timestamp pattern: matches both "01/09/26 07:56:13", "01/09/2607:56:13", "2026-09-01 07:56:13"
 RE_NORM_DATETIME = re.compile(
-	r"^(\d{1,2}[/-]\d{1,2}[/-](?:[12]\d{3}|\d{2}))\s*(\d{1,2}:\d{2}(?::\d{2})?)"
+	r"^(\d{1,2}[/-]\d{1,2}[/-](?:[12]\d{3}|\d{2})|(?:\d{4})[/-]\d{1,2}[/-]\d{1,2})\s*(\d{1,2}:\d{2}(?::\d{2})?)"
 )
 
-# Row starting with SL (1-31) and Date (DD/MM/YY)
-RE_ROW_START = re.compile(r"^\s*(\d{1,2})\s+(\d{1,2}/\d{1,2}/\d{2,4})(.*)$")
+# Row starting with SL (1-31) and Date (DD/MM/YY or YYYY-MM-DD)
+RE_ROW_START = re.compile(r"^\s*(\d{1,2})\s+(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})(.*)$")
 
 # Known non-punch attendance statuses
 NON_PUNCH_STATUSES = {
@@ -35,8 +35,8 @@ NON_PUNCH_STATUSES = {
 
 def normalize_datetime(dt_str: str) -> Optional[str]:
 	"""
-	Normalizes a DD/MM/YY HH:MM:SS (or DD/MM/YYYY) string into standard
-	ISO 'YYYY-MM-DD HH:MM:SS' format expected by Frappe Employee Checkin.
+	Normalizes a DD/MM/YY HH:MM:SS, DD/MM/YYYY, or YYYY-MM-DD HH:MM:SS string
+	into standard ISO 'YYYY-MM-DD HH:MM:SS' format.
 	Handles timestamps both with and without space (e.g. '01/09/26 07:56:13' or '01/09/2607:56:13').
 	"""
 	if not dt_str or not dt_str.strip():
@@ -61,9 +61,16 @@ def normalize_datetime(dt_str: str) -> Optional[str]:
 		return None
 
 	try:
-		day = int(d_parts[0])
-		month = int(d_parts[1])
-		year = int(d_parts[2])
+		if len(d_parts[0]) == 4:
+			# YYYY-MM-DD
+			year = int(d_parts[0])
+			month = int(d_parts[1])
+			day = int(d_parts[2])
+		else:
+			# DD-MM-YY or DD-MM-YYYY
+			day = int(d_parts[0])
+			month = int(d_parts[1])
+			year = int(d_parts[2])
 	except ValueError:
 		return None
 
@@ -85,7 +92,7 @@ def normalize_datetime(dt_str: str) -> Optional[str]:
 
 def normalize_date(d_str: str) -> Optional[str]:
 	"""
-	Normalizes a DD/MM/YY or DD/MM/YYYY string into 'YYYY-MM-DD'.
+	Normalizes a DD/MM/YY, DD/MM/YYYY, or YYYY-MM-DD string into 'YYYY-MM-DD'.
 	"""
 	if not d_str or not d_str.strip():
 		return None
@@ -99,14 +106,94 @@ def normalize_date(d_str: str) -> Optional[str]:
 	if not d_parts or len(d_parts) != 3:
 		return None
 	try:
-		day = int(d_parts[0])
-		month = int(d_parts[1])
-		year = int(d_parts[2])
+		if len(d_parts[0]) == 4:
+			year = int(d_parts[0])
+			month = int(d_parts[1])
+			day = int(d_parts[2])
+		else:
+			day = int(d_parts[0])
+			month = int(d_parts[1])
+			year = int(d_parts[2])
 	except ValueError:
 		return None
 	if year < 100:
 		year = 2000 + year
 	return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def format_date_system(d_str: Any) -> str:
+	"""
+	Formats a date into Frappe's current system date format (e.g. dd-mm-yyyy).
+	Falls back cleanly if Frappe site context is absent.
+	"""
+	if not d_str:
+		return ""
+	s = str(d_str).strip()
+	norm = normalize_date(s)
+	if not norm:
+		# Try textual month e.g. 01-Nov-15
+		try:
+			import frappe
+			from frappe.utils import getdate, format_date
+			gd = getdate(s)
+			if gd:
+				return format_date(gd)
+		except Exception:
+			pass
+		return s
+
+	try:
+		import frappe
+		from frappe.utils import format_date
+		return format_date(norm)
+	except Exception:
+		# Fallback to DD-MM-YYYY
+		parts = norm.split("-")
+		return f"{parts[2]}-{parts[1]}-{parts[0]}"
+
+
+def format_datetime_system(dt_str: Any) -> str:
+	"""
+	Formats a datetime into Frappe's current system date and time format (e.g. dd-mm-yyyy HH:mm:ss).
+	Falls back cleanly if Frappe site context is absent.
+	"""
+	if not dt_str:
+		return ""
+	s = str(dt_str).strip()
+	# If string is only a time (no date separator), use format_time_system
+	if "/" not in s and "-" not in s:
+		return format_time_system(s)
+
+	norm = normalize_datetime(s)
+	if not norm:
+		return s
+
+	try:
+		import frappe
+		from frappe.utils import format_datetime
+		return format_datetime(norm)
+	except Exception:
+		parts = norm.split(" ")
+		d_parts = parts[0].split("-")
+		return f"{d_parts[2]}-{d_parts[1]}-{d_parts[0]} {parts[1]}"
+
+
+def format_time_system(t_str: Any) -> str:
+	"""
+	Formats a time string (e.g. '07:56:13' or '07:56') into Frappe's current system time format.
+	"""
+	if not t_str:
+		return ""
+	s = str(t_str).strip()
+	if "/" in s or "-" in s:
+		return format_datetime_system(s)
+
+	try:
+		import frappe
+		from frappe.utils import format_time
+		return format_time(s)
+	except Exception:
+		return s
 
 
 class JobCardParser:
@@ -492,14 +579,14 @@ class JobCardParser:
 						"business_unit": b_unit,
 						"jobtitle": jobtitle,
 						"line": line,
-						"join_date": join_date,
-						"date": d.get("date", ""),
-						"in_time": d.get("in_time", ""),
-						"out_time": d.get("out_time", ""),
+						"join_date": format_date_system(join_date),
+						"date": format_date_system(d.get("date", "")),
+						"in_time": format_datetime_system(d.get("in_time", "")),
+						"out_time": format_datetime_system(d.get("out_time", "")),
 						"late_min": d.get("late_min", ""),
 						"exit_early_min": d.get("exit_early_min", ""),
-						"lunch_out": d.get("lunch_out", ""),
-						"lunch_in": d.get("lunch_in", ""),
+						"lunch_out": format_time_system(d.get("lunch_out", "")),
+						"lunch_in": format_time_system(d.get("lunch_in", "")),
 						"ot_hr": d.get("ot_hr", ""),
 						"status": d.get("status", ""),
 					})
@@ -520,14 +607,14 @@ class JobCardParser:
 					"business_unit": b_unit,
 					"jobtitle": jobtitle,
 					"line": line,
-					"join_date": join_date,
-					"date": r.get("date", ""),
-					"in_time": r.get("in_time", "") or "",
-					"out_time": r.get("out_time", "") or "",
+					"join_date": format_date_system(join_date),
+					"date": format_date_system(r.get("date", "")),
+					"in_time": format_datetime_system(r.get("in_time", "") or ""),
+					"out_time": format_datetime_system(r.get("out_time", "") or ""),
 					"late_min": r.get("late", "") or r.get("late_min", "") or "",
 					"exit_early_min": r.get("exit_early", "") or r.get("exit_early_min", "") or "",
-					"lunch_out": r.get("lunch_out", "") or "",
-					"lunch_in": r.get("lunch_in", "") or "",
+					"lunch_out": format_time_system(r.get("lunch_out", "") or ""),
+					"lunch_in": format_time_system(r.get("lunch_in", "") or ""),
 					"ot_hr": r.get("ot", "") or r.get("ot_hr", "") or "",
 					"status": r.get("status", "") or "",
 				})

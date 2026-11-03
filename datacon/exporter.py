@@ -7,6 +7,12 @@ from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple
 import openpyxl
 
 
+from datacon.parser import (
+	format_date_system,
+	format_datetime_system,
+	format_time_system,
+)
+
 JOB_CARD_ALL_HEADERS = [
 	"Employee ID",
 	"Employee Name",
@@ -84,6 +90,14 @@ class CheckinExporter:
 				k = col.get("key") or col.get("column_key") or ""
 				if k in ("employee", "employee_id"):
 					v = row.get("employee") or row.get("employee_id", "")
+				elif k == "time":
+					v = format_datetime_system(row.get("time", ""))
+				elif k in ("in_time", "out_time"):
+					v = format_datetime_system(row.get(k, ""))
+				elif k in ("date", "join_date"):
+					v = format_date_system(row.get(k, ""))
+				elif k in ("lunch_out", "lunch_in"):
+					v = format_time_system(row.get(k, ""))
 				else:
 					v = row.get(k, "")
 				vals.append("" if v is None else v)
@@ -93,19 +107,19 @@ class CheckinExporter:
 			return [
 				row.get("employee", ""),
 				row.get("log_type", ""),
-				row.get("time", ""),
+				format_datetime_system(row.get("time", "")),
 				row.get("device_id", ""),
-				row.get("lunch_out", ""),
-				row.get("lunch_in", ""),
+				format_time_system(row.get("lunch_out", "")),
+				format_time_system(row.get("lunch_in", "")),
 			]
 		elif self.mode == "extended":
 			return [
 				row.get("employee", ""),
 				row.get("log_type", ""),
-				row.get("time", ""),
+				format_datetime_system(row.get("time", "")),
 				row.get("device_id", ""),
-				row.get("lunch_out", ""),
-				row.get("lunch_in", ""),
+				format_time_system(row.get("lunch_out", "")),
+				format_time_system(row.get("lunch_in", "")),
 				row.get("employee_name", ""),
 				row.get("business_unit", ""),
 				row.get("jobtitle", ""),
@@ -118,14 +132,14 @@ class CheckinExporter:
 				row.get("business_unit", ""),
 				row.get("jobtitle", ""),
 				row.get("line", ""),
-				row.get("join_date", ""),
-				row.get("date", ""),
-				row.get("in_time", ""),
-				row.get("out_time", ""),
+				format_date_system(row.get("join_date", "")),
+				format_date_system(row.get("date", "")),
+				format_datetime_system(row.get("in_time", "")),
+				format_datetime_system(row.get("out_time", "")),
 				row.get("late_min", ""),
 				row.get("exit_early_min", ""),
-				row.get("lunch_out", ""),
-				row.get("lunch_in", ""),
+				format_time_system(row.get("lunch_out", "")),
+				format_time_system(row.get("lunch_in", "")),
 				row.get("ot_hr", ""),
 				row.get("status", ""),
 			]

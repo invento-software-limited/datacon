@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 import frappe
 from frappe.utils import now_datetime
-from datacon.parser import JobCardParser
+from datacon.parser import JobCardParser, normalize_datetime
 
 
 class BulkCheckinImporter:
@@ -96,8 +96,18 @@ class BulkCheckinImporter:
 
 			total_processed += len(batch)
 
+			# Normalize times to standard ISO for MariaDB and deduplication
+			norm_batch = []
+			for b in batch:
+				rec_copy = dict(b)
+				if rec_copy.get("time"):
+					norm_t = normalize_datetime(rec_copy["time"])
+					if norm_t:
+						rec_copy["time"] = norm_t
+				norm_batch.append(rec_copy)
+
 			# Get min and max time in this batch for targeted duplicate lookup
-			times = [b["time"] for b in batch if b.get("time")]
+			times = [b["time"] for b in norm_batch if b.get("time")]
 			existing_pairs = set()
 			if self.skip_duplicates and times:
 				min_t = min(times)
@@ -105,7 +115,7 @@ class BulkCheckinImporter:
 				existing_pairs = self.get_existing_checkins(min_t, max_t)
 
 			rows_to_insert = []
-			for rec in batch:
+			for rec in norm_batch:
 				emp = rec.get("employee")
 				t = rec.get("time")
 				if not emp or not t:
