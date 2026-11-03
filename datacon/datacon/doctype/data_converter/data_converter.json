@@ -1,0 +1,337 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "autoname": "naming_series:",
+ "creation": "2026-11-03 16:25:00",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "naming_series",
+  "title",
+  "column_break_ufzz",
+  "status",
+  "section_break_input",
+  "pdf_file",
+  "server_file_path",
+  "column_break_1",
+  "company",
+  "device_id",
+  "section_break_options",
+  "data_format",
+  "export_format",
+  "mode",
+  "column_break_2",
+  "batch_size",
+  "skip_duplicates",
+  "section_break_files",
+  "output_files",
+  "section_break_preview",
+  "preview_html",
+  "section_break_columns",
+  "columns",
+  "section_break_results",
+  "progress_percent",
+  "current_page",
+  "total_pages",
+  "total_records",
+  "column_break_3",
+  "report_date",
+  "unique_employees",
+  "time_taken",
+  "primary_output_file",
+  "section_break_log",
+  "log_summary"
+ ],
+ "fields": [
+  {
+   "default": "DCON-.YYYY.-.#####",
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "label": "Series",
+   "options": "DCON-.YYYY.-.#####",
+   "reqd": 1
+  },
+  {
+   "description": "Descriptive title (e.g. Farseeing Job Card - Sep 2026)",
+   "fieldname": "title",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Title"
+  },
+  {
+   "default": "Draft",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Draft\nQueued\nProcessing\nCompleted\nFailed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_input",
+   "fieldtype": "Section Break",
+   "label": "Job Card PDF Input"
+  },
+  {
+   "description": "Upload a monthly Farseeing / Shangu Job Card PDF",
+   "fieldname": "pdf_file",
+   "fieldtype": "Attach",
+   "label": "Upload Job Card PDF"
+  },
+  {
+   "description": "Or provide an absolute server path (recommended for huge 3,000-5,000 page files or directories)",
+   "fieldname": "server_file_path",
+   "fieldtype": "Small Text",
+   "label": "Or Server File / Folder Path"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company"
+  },
+  {
+   "default": "Farseeing-JobCard",
+   "description": "Location / Device ID saved on each Employee Checkin record",
+   "fieldname": "device_id",
+   "fieldtype": "Data",
+   "label": "Device ID"
+  },
+  {
+   "fieldname": "section_break_options",
+   "fieldtype": "Section Break",
+   "label": "Conversion Settings"
+  },
+  {
+   "default": "As in PDF",
+   "description": "Choose between full Job Card daily details or standardized Employee Checkin punch logs",
+   "fieldname": "data_format",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Data Format",
+   "options": "As in PDF\nEmployee Checkin",
+   "reqd": 1
+  },
+  {
+   "default": "Excel (.xlsx)",
+   "fieldname": "export_format",
+   "fieldtype": "Select",
+   "label": "File Format",
+   "options": "Excel (.xlsx)\nCSV (.csv)\nDirect Import to Database",
+   "reqd": 1
+  },
+  {
+   "default": "Full Job Card (All Columns except SL NO)",
+   "fieldname": "mode",
+   "fieldtype": "Select",
+   "hidden": 1,
+   "label": "Legacy Columns Mode",
+   "options": "Full Job Card (All Columns except SL NO)\nStandard Checkin (Frappe Import Format)\nExtended Checkin (Frappe Checkin + Metadata)"
+  },
+  {
+   "fieldname": "column_break_2",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "500000",
+   "description": "Maximum rows per Excel file (splits automatically if exceeded)",
+   "fieldname": "batch_size",
+   "fieldtype": "Int",
+   "label": "Max Rows Per File"
+  },
+  {
+   "default": "1",
+   "description": "When importing directly into database, skip existing (employee, time) checkins",
+   "fieldname": "skip_duplicates",
+   "fieldtype": "Check",
+   "label": "Skip Duplicates"
+  },
+  {
+   "fieldname": "section_break_preview",
+   "fieldtype": "Section Break",
+   "label": "Data Preview"
+  },
+  {
+   "fieldname": "preview_html",
+   "fieldtype": "HTML",
+   "label": "Preview Table"
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_break_columns",
+   "fieldtype": "Section Break",
+   "label": "Columns to Export (Include / Exclude)"
+  },
+  {
+   "description": "Check the columns to include in the output file, or customize export header labels.",
+   "fieldname": "columns",
+   "fieldtype": "Table",
+   "label": "Columns Selection",
+   "options": "Data Converter Column"
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_break_results",
+   "fieldtype": "Section Break",
+   "label": "Processing Results & Progress"
+  },
+  {
+   "fieldname": "progress_percent",
+   "fieldtype": "Percent",
+   "in_list_view": 1,
+   "label": "Progress",
+   "read_only": 1
+  },
+  {
+   "fieldname": "current_page",
+   "fieldtype": "Int",
+   "label": "Current Page",
+   "read_only": 1
+  },
+  {
+   "fieldname": "report_date",
+   "fieldtype": "Data",
+   "label": "Extracted Report Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_pages",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Total Pages Processed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_records",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Total Checkins Extracted",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_3",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "unique_employees",
+   "fieldtype": "Int",
+   "label": "Distinct Employees",
+   "read_only": 1
+  },
+  {
+   "fieldname": "time_taken",
+   "fieldtype": "Float",
+   "label": "Time Taken (Seconds)",
+   "read_only": 1
+  },
+  {
+   "description": "Click to download the primary converted Excel/CSV file",
+   "fieldname": "primary_output_file",
+   "fieldtype": "Attach",
+   "in_list_view": 1,
+   "label": "Primary Output File",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_files",
+   "fieldtype": "Section Break",
+   "label": "Generated Output Files"
+  },
+  {
+   "fieldname": "output_files",
+   "fieldtype": "Table",
+   "label": "Generated Output Files",
+   "options": "Data Converter File",
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "section_break_log",
+   "fieldtype": "Section Break",
+   "label": "Execution Summary & Log"
+  },
+  {
+   "fieldname": "log_summary",
+   "fieldtype": "Small Text",
+   "label": "Execution Summary",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_ufzz",
+   "fieldtype": "Column Break"
+  }
+ ],
+ "links": [],
+ "modified": "2026-11-03 18:27:27.849373",
+ "modified_by": "Administrator",
+ "module": "DataCon",
+ "name": "Data Converter",
+ "naming_rule": "By \"Naming Series\" field",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "role": "HR Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "role": "HR User",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "search_fields": "title,report_date,status,data_format",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [
+  {
+   "color": "Gray",
+   "title": "Draft"
+  },
+  {
+   "color": "Orange",
+   "title": "Queued"
+  },
+  {
+   "color": "Blue",
+   "title": "Processing"
+  },
+  {
+   "color": "Green",
+   "title": "Completed"
+  },
+  {
+   "color": "Red",
+   "title": "Failed"
+  }
+ ],
+ "title_field": "title"
+}

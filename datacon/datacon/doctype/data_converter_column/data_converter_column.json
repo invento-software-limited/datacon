@@ -1,0 +1,52 @@
+{
+ "actions": [],
+ "allow_rename": 0,
+ "creation": "2026-11-03 18:25:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "column_key",
+  "column_label",
+  "include"
+ ],
+ "fields": [
+  {
+   "columns": 3,
+   "fieldname": "column_key",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Column Key",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "columns": 4,
+   "fieldname": "column_label",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Export Header Label",
+   "reqd": 1
+  },
+  {
+   "columns": 2,
+   "default": "1",
+   "fieldname": "include",
+   "fieldtype": "Check",
+   "in_list_view": 1,
+   "label": "Include"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-11-03 18:25:00.000000",
+ "modified_by": "Administrator",
+ "module": "DataCon",
+ "name": "Data Converter Column",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "idx",
+ "sort_order": "ASC",
+ "states": []
+}

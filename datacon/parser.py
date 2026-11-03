@@ -1,0 +1,560 @@
+# Copyright (c) 2026, Invento Software Limited and contributors
+# For license information, please see license.txt
+
+import re
+from datetime import datetime
+from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+import pymupdf
+
+
+# Regex patterns for Job Card Details header and employee card
+RE_COMPANY = re.compile(r"Farseeing\s+Knit\s+Composite\s+Ltd\.", re.IGNORECASE)
+RE_REPORT_DATE = re.compile(r"Report\s*Date\s*[:：]?\s*([A-Za-z]{3,}\s*,\s*\d{2,4})", re.IGNORECASE)
+RE_PRINT_DATE = re.compile(r"Print\s*Date\s*[:：]?\s*(\d{1,2}/\d{1,2}/\d{2,4})", re.IGNORECASE)
+
+# Timestamp pattern: matches both "01/09/26 07:56:13" and "01/09/2607:56:13"
+RE_NORM_DATETIME = re.compile(
+	r"^(\d{1,2}[/-]\d{1,2}[/-](?:[12]\d{3}|\d{2}))\s*(\d{1,2}:\d{2}(?::\d{2})?)"
+)
+
+# Row starting with SL (1-31) and Date (DD/MM/YY)
+RE_ROW_START = re.compile(r"^\s*(\d{1,2})\s+(\d{1,2}/\d{1,2}/\d{2,4})(.*)$")
+
+# Known non-punch attendance statuses
+NON_PUNCH_STATUSES = {
+	"off day",
+	"holiday",
+	"absent",
+	"leave",
+	"leave: sl",
+	"leave: cl",
+	"leave: el",
+	"leave: ml",
+}
+
+
+def normalize_datetime(dt_str: str) -> Optional[str]:
+	"""
+	Normalizes a DD/MM/YY HH:MM:SS (or DD/MM/YYYY) string into standard
+	ISO 'YYYY-MM-DD HH:MM:SS' format expected by Frappe Employee Checkin.
+	Handles timestamps both with and without space (e.g. '01/09/26 07:56:13' or '01/09/2607:56:13').
+	"""
+	if not dt_str or not dt_str.strip():
+		return None
+
+	s = dt_str.strip()
+	m = RE_NORM_DATETIME.match(s)
+	if not m:
+		return None
+
+	date_part, time_part = m.group(1), m.group(2)
+
+	# Normalize date
+	date_delimiters = ["/", "-"]
+	d_parts = None
+	for delim in date_delimiters:
+		if delim in date_part:
+			d_parts = date_part.split(delim)
+			break
+
+	if not d_parts or len(d_parts) != 3:
+		return None
+
+	try:
+		day = int(d_parts[0])
+		month = int(d_parts[1])
+		year = int(d_parts[2])
+	except ValueError:
+		return None
+
+	# Handle 2-digit years
+	if year < 100:
+		year = 2000 + year
+
+	# Normalize time
+	t_parts = time_part.split(":")
+	try:
+		hour = int(t_parts[0])
+		minute = int(t_parts[1])
+		second = int(t_parts[2]) if len(t_parts) > 2 else 0
+	except (ValueError, IndexError):
+		return None
+
+	return f"{year:04d}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}:{second:02d}"
+
+
+def normalize_date(d_str: str) -> Optional[str]:
+	"""
+	Normalizes a DD/MM/YY or DD/MM/YYYY string into 'YYYY-MM-DD'.
+	"""
+	if not d_str or not d_str.strip():
+		return None
+	s = d_str.strip()
+	delims = ["/", "-"]
+	d_parts = None
+	for d in delims:
+		if d in s:
+			d_parts = s.split(d)
+			break
+	if not d_parts or len(d_parts) != 3:
+		return None
+	try:
+		day = int(d_parts[0])
+		month = int(d_parts[1])
+		year = int(d_parts[2])
+	except ValueError:
+		return None
+	if year < 100:
+		year = 2000 + year
+	return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+class JobCardParser:
+	"""
+	High-performance streaming parser for Farseeing Knit Composite Ltd.
+	(Shangu Group) Job Card attendance PDFs.
+	Extracts metadata and daily punch timestamps into Frappe Employee Checkin records.
+	"""
+
+	def __init__(self, default_device_id: str = "Farseeing-JobCard"):
+		self.default_device_id = default_device_id
+
+	def parse_metadata_from_text(self, text: str) -> Dict[str, Any]:
+		"""Extracts header metadata (Employee ID, Name, Business Unit, Jobtitle, etc.) from page text."""
+		metadata = {
+			"employee_id": None,
+			"employee_name": None,
+			"business_unit": None,
+			"jobtitle": None,
+			"line": None,
+			"join_date": None,
+			"report_date": None,
+			"print_date": None,
+		}
+
+		# Employee ID (supports both standard and inverted layouts)
+		m = re.search(r"Employee\s*ID\s*[:：]?\s*([A-Za-z0-9_-]+)", text, re.IGNORECASE)
+		if m and m.group(1).upper() not in ("SL", "NO", "NAME", "LINE", "BUSINESS", "JOBTITLE"):
+			metadata["employee_id"] = m.group(1).strip()
+		else:
+			m2 = re.search(r"([A-Za-z0-9_-]+)\s*(?:\n|\s)*Employee\s*ID", text, re.IGNORECASE)
+			if m2 and m2.group(1).upper() not in ("SL", "NO", "NAME", "LINE", "BUSINESS", "JOBTITLE"):
+				metadata["employee_id"] = m2.group(1).strip()
+
+		# Name (supports both standard and inverted layouts)
+		m = re.search(r"Name\s*[:：]\s*([^\n\r]+?)(?=\s+(?:Business\s*Unit|Jobtitle|Line|Join\s*Date)|$)", text, re.IGNORECASE) or re.search(
+			r"([^\n\r]+?)\s*(?:\n|\s)*Name\s*[:：]?", text, re.IGNORECASE
+		)
+		if m:
+			metadata["employee_name"] = m.group(1).strip()
+
+		# Business Unit
+		m = re.search(r"Business\s*Unit\s*[:：]\s*([^\n\r]+?)(?=\s+(?:Jobtitle|Line|Join\s*Date|Name)|$)", text, re.IGNORECASE) or re.search(
+			r"([^\n\r]+?)\s*(?:\n|\s)*Business\s*Unit", text, re.IGNORECASE
+		)
+		if m:
+			metadata["business_unit"] = m.group(1).strip()
+
+		# Jobtitle
+		m = re.search(r"Jobtitle\s*[:：]\s*([^\n\r]+?)(?=\s+(?:Line|Join\s*Date|Business\s*Unit)|$)", text, re.IGNORECASE) or re.search(
+			r"([^\n\r]+?)\s*(?:\n|\s)*Jobtitle", text, re.IGNORECASE
+		)
+		if m:
+			metadata["jobtitle"] = m.group(1).strip()
+
+		# Line
+		m = re.search(r"Line\s*[:：]\s*([^\n\r]*?)(?=\s+(?:Join\s*Date|Jobtitle)|$)", text, re.IGNORECASE) or re.search(
+			r"([^\n\r]*?)\s*(?:\n|\s)*Line\s*[:：]?", text, re.IGNORECASE
+		)
+		if m:
+			val = m.group(1).strip()
+			metadata["line"] = "" if val in (":", "：") else val.lstrip(":：").strip()
+
+		# Join Date
+		m = re.search(r"Join\s*Date\s*[:：]?\s*([0-9]{1,2}-[A-Za-z]{3}-[0-9]{2,4})", text, re.IGNORECASE) or re.search(
+			r"([0-9]{1,2}-[A-Za-z]{3}-[0-9]{2,4})\s*(?:\n|\s)*Join\s*Date", text, re.IGNORECASE
+		)
+		if m:
+			metadata["join_date"] = m.group(1).strip()
+
+		m = RE_REPORT_DATE.search(text)
+		if m:
+			metadata["report_date"] = m.group(1).strip()
+
+		m = RE_PRINT_DATE.search(text)
+		if m:
+			metadata["print_date"] = m.group(1).strip()
+
+		return metadata
+
+	def parse_page_blocks(self, page, metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
+		"""
+		High-speed (~2ms) coordinate-based block parser for Pridesys ERP layout.
+		Detects vertical columns:
+		  - IN-TIME punches: x0 in range [85, 135]
+		  - OUT-TIME punches: x0 in range [165, 215]
+		"""
+		emp_id = metadata.get("employee_id")
+		if not emp_id:
+			return []
+
+		blocks = page.get_text("blocks")
+		checkins = []
+
+		for b in blocks:
+			txt = b[4].strip()
+			x0, y0 = b[0], b[1]
+			# Filter to attendance table body vertical region
+			if 170 <= y0 <= 650:
+				if 85 <= x0 <= 135:  # IN punch column
+					for line in txt.split("\n"):
+						norm = normalize_datetime(line)
+						if norm:
+							checkins.append({
+								"employee": emp_id,
+								"log_type": "IN",
+								"time": norm,
+								"device_id": self.default_device_id,
+								"employee_name": metadata.get("employee_name"),
+								"business_unit": metadata.get("business_unit"),
+								"jobtitle": metadata.get("jobtitle"),
+								"status": "Present",
+								"raw_date": norm.split()[0],
+							})
+				elif 165 <= x0 <= 215:  # OUT punch column
+					for line in txt.split("\n"):
+						norm = normalize_datetime(line)
+						if norm:
+							checkins.append({
+								"employee": emp_id,
+								"log_type": "OUT",
+								"time": norm,
+								"device_id": self.default_device_id,
+								"employee_name": metadata.get("employee_name"),
+								"business_unit": metadata.get("business_unit"),
+								"jobtitle": metadata.get("jobtitle"),
+								"status": "Present",
+								"raw_date": norm.split()[0],
+							})
+
+		return checkins
+
+	def parse_page_text_lines(self, text: str) -> List[Dict[str, Any]]:
+		"""
+		Parses horizontal text lines where SL NO and Date start each row.
+		"""
+		rows_data = []
+		lines = text.split("\n")
+
+		for line in lines:
+			line_s = line.strip()
+			if not line_s:
+				continue
+
+			m = RE_ROW_START.match(line_s)
+			if not m:
+				continue
+
+			sl = m.group(1)
+			date_val = m.group(2)
+			remainder = m.group(3).strip()
+
+			status = None
+			for nps in NON_PUNCH_STATUSES:
+				if nps in remainder.lower():
+					status = nps.title()
+					break
+
+			timestamps = re.findall(r"(\d{1,2}/\d{1,2}/\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?)", remainder)
+
+			in_time = timestamps[0] if len(timestamps) > 0 else None
+			out_time = timestamps[1] if len(timestamps) > 1 else None
+
+			if not status and (in_time or out_time):
+				status = "Present"
+
+			rows_data.append({
+				"sl": sl,
+				"date": date_val,
+				"in_time": in_time,
+				"out_time": out_time,
+				"status": status,
+			})
+
+		return rows_data
+
+	def parse_page_table(self, page) -> List[Dict[str, Any]]:
+		"""
+		Fallback table extractor using PyMuPDF's table detection.
+		"""
+		try:
+			tabs = page.find_tables()
+		except Exception:
+			return []
+
+		if not tabs or len(tabs.tables) == 0:
+			return []
+
+		rows_data = []
+		for tab in tabs.tables:
+			extracted = tab.extract()
+			if not extracted or len(extracted) < 2:
+				continue
+
+			# Identify columns from header row
+			header = [str(c or "").strip().upper() for c in extracted[0]]
+			col_map = {}
+			for idx, col_name in enumerate(header):
+				clean_col = re.sub(r"[^A-Z]", "", col_name)
+				if "SL" in clean_col:
+					col_map["sl"] = idx
+				elif "DATE" in clean_col and "IN" not in clean_col and "OUT" not in clean_col:
+					col_map["date"] = idx
+				elif "INTIME" in clean_col or clean_col == "IN":
+					col_map["in_time"] = idx
+				elif "OUTTIME" in clean_col or clean_col == "OUT":
+					col_map["out_time"] = idx
+				elif "STATUS" in clean_col:
+					col_map["status"] = idx
+
+			if "date" not in col_map and ("in_time" not in col_map and "out_time" not in col_map):
+				continue
+
+			for r in extracted[1:]:
+				if not r:
+					continue
+				sl = r[col_map["sl"]].strip() if "sl" in col_map and col_map["sl"] < len(r) and r[col_map["sl"]] else None
+				date_val = r[col_map["date"]].strip() if "date" in col_map and col_map["date"] < len(r) and r[col_map["date"]] else None
+				in_time = r[col_map["in_time"]].strip() if "in_time" in col_map and col_map["in_time"] < len(r) and r[col_map["in_time"]] else None
+				out_time = r[col_map["out_time"]].strip() if "out_time" in col_map and col_map["out_time"] < len(r) and r[col_map["out_time"]] else None
+				status = r[col_map["status"]].strip() if "status" in col_map and col_map["status"] < len(r) and r[col_map["status"]] else None
+
+				if date_val:
+					rows_data.append({
+						"sl": sl,
+						"date": date_val,
+						"in_time": in_time,
+						"out_time": out_time,
+						"status": status,
+					})
+
+		return rows_data
+
+	def parse_page(self, page, page_number: int = 1) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+		"""
+		Parses a single PyMuPDF page.
+		Returns (metadata_dict, checkin_records_list).
+		Each checkin record contains employee, log_type, time, lunch_out, lunch_in, device_id, etc.
+		"""
+		metadata, daily_rows = self.parse_page_daily_rows(page, page_number=page_number)
+		emp_id = metadata.get("employee_id")
+		if not emp_id:
+			return metadata, []
+
+		checkins = []
+		for r in daily_rows:
+			raw_in = r.get("in_time")
+			raw_out = r.get("out_time")
+			status = r.get("status") or "Present"
+			lunch_out = r.get("lunch_out") or ""
+			lunch_in = r.get("lunch_in") or ""
+			raw_date = r.get("date") or ""
+
+			# Parse IN punch
+			if raw_in:
+				norm_in = normalize_datetime(raw_in)
+				if norm_in:
+					checkins.append({
+						"employee": emp_id,
+						"employee_id": emp_id,
+						"log_type": "IN",
+						"time": norm_in,
+						"device_id": self.default_device_id,
+						"lunch_out": lunch_out,
+						"lunch_in": lunch_in,
+						"employee_name": metadata.get("employee_name"),
+						"business_unit": metadata.get("business_unit"),
+						"jobtitle": metadata.get("jobtitle"),
+						"status": status,
+						"raw_date": raw_date,
+					})
+
+			# Parse OUT punch
+			if raw_out:
+				norm_out = normalize_datetime(raw_out)
+				if norm_out:
+					checkins.append({
+						"employee": emp_id,
+						"employee_id": emp_id,
+						"log_type": "OUT",
+						"time": norm_out,
+						"device_id": self.default_device_id,
+						"lunch_out": lunch_out,
+						"lunch_in": lunch_in,
+						"employee_name": metadata.get("employee_name"),
+						"business_unit": metadata.get("business_unit"),
+						"jobtitle": metadata.get("jobtitle"),
+						"status": status,
+						"raw_date": raw_date,
+					})
+
+		return metadata, checkins
+
+	def stream_pdf_checkins(
+		self,
+		pdf_path: str,
+		progress_callback: Optional[Callable[[int, int, Dict[str, Any]], None]] = None,
+	) -> Generator[Dict[str, Any], None, None]:
+		"""
+		High-scale generator yielding checkin dicts page-by-page.
+		Pages are closed and garbage collected immediately, keeping RAM near zero.
+		"""
+		doc = pymupdf.open(pdf_path)
+		total_pages = len(doc)
+
+		for page_idx in range(total_pages):
+			page = doc.load_page(page_idx)
+			metadata, checkins = self.parse_page(page, page_number=page_idx + 1)
+			del page  # Free C memory immediately
+
+			if progress_callback:
+				progress_callback(page_idx + 1, total_pages, metadata)
+
+			for chk in checkins:
+				yield chk
+
+		doc.close()
+
+	def parse_page_daily_rows(self, page, page_number: int = 1) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+		"""
+		Extracts all Job Card daily rows from a page with all columns except SL NO:
+		Employee ID, Name, Business Unit, Jobtitle, Line, Join Date, Date, IN TIME,
+		OUT TIME, Late (Min), Exit Early (Min), Lunch Out, Lunch IN, OT HR, Status.
+		"""
+		text = page.get_text()
+		metadata = self.parse_metadata_from_text(text)
+		metadata["page_number"] = page_number
+
+		emp_id = metadata.get("employee_id") or ""
+		emp_name = metadata.get("employee_name") or ""
+		b_unit = metadata.get("business_unit") or ""
+		jobtitle = metadata.get("jobtitle") or ""
+		line = metadata.get("line") or ""
+		join_date = metadata.get("join_date") or ""
+
+		# 1. Fast coordinate block parser
+		blocks = page.get_text("blocks")
+
+		# Detect dynamic footer summary start boundary to prevent summary statistics from entering daily table rows
+		summary_y = 9999.0
+		for b in blocks:
+			b_txt_upper = b[4].upper()
+			if "DAYS IN MONTH" in b_txt_upper or "NUMBER OF" in b_txt_upper or "TOTAL OVERTIME" in b_txt_upper:
+				if b[1] < summary_y:
+					summary_y = b[1]
+
+		days = [{} for _ in range(31)]
+		coord_hits = 0
+
+		for b in blocks:
+			txt = b[4].strip()
+			x0, y0 = b[0], b[1]
+			if 180 <= y0 < summary_y - 2:
+				row_idx = int(round((y0 - 186.1) / 13.5))
+				if 0 <= row_idx < 31:
+					if 50 <= x0 <= 75 and re.match(r"^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$", txt):
+						days[row_idx]["date"] = txt
+						coord_hits += 1
+					elif 85 <= x0 <= 135:
+						days[row_idx]["in_time"] = txt
+					elif 165 <= x0 <= 215:
+						days[row_idx]["out_time"] = txt
+					elif 250 <= x0 <= 285:
+						days[row_idx]["late_min"] = txt
+					elif 315 <= x0 <= 350:
+						days[row_idx]["exit_early_min"] = txt
+					elif 375 <= x0 <= 410:
+						days[row_idx]["lunch_out"] = txt
+					elif 425 <= x0 <= 455:
+						days[row_idx]["lunch_in"] = txt
+					elif 465 <= x0 <= 490:
+						days[row_idx]["ot_hr"] = txt
+					elif 495 <= x0 <= 550:
+						days[row_idx]["status"] = txt
+
+		daily_rows = []
+		if coord_hits >= 1:
+			for d in days:
+				if d.get("date"):
+					daily_rows.append({
+						"employee": emp_id,
+						"employee_name": emp_name,
+						"business_unit": b_unit,
+						"jobtitle": jobtitle,
+						"line": line,
+						"join_date": join_date,
+						"date": d.get("date", ""),
+						"in_time": d.get("in_time", ""),
+						"out_time": d.get("out_time", ""),
+						"late_min": d.get("late_min", ""),
+						"exit_early_min": d.get("exit_early_min", ""),
+						"lunch_out": d.get("lunch_out", ""),
+						"lunch_in": d.get("lunch_in", ""),
+						"ot_hr": d.get("ot_hr", ""),
+						"status": d.get("status", ""),
+					})
+			return metadata, daily_rows
+
+		# 2. Fallback to horizontal text lines or table detection
+		rows = self.parse_page_text_lines(text)
+		if not rows or len(rows) < 5:
+			tab_rows = self.parse_page_table(page)
+			if len(tab_rows) > len(rows):
+				rows = tab_rows
+
+		for r in rows:
+			if r.get("date"):
+				daily_rows.append({
+					"employee": emp_id,
+					"employee_name": emp_name,
+					"business_unit": b_unit,
+					"jobtitle": jobtitle,
+					"line": line,
+					"join_date": join_date,
+					"date": r.get("date", ""),
+					"in_time": r.get("in_time", "") or "",
+					"out_time": r.get("out_time", "") or "",
+					"late_min": r.get("late", "") or r.get("late_min", "") or "",
+					"exit_early_min": r.get("exit_early", "") or r.get("exit_early_min", "") or "",
+					"lunch_out": r.get("lunch_out", "") or "",
+					"lunch_in": r.get("lunch_in", "") or "",
+					"ot_hr": r.get("ot", "") or r.get("ot_hr", "") or "",
+					"status": r.get("status", "") or "",
+				})
+
+		return metadata, daily_rows
+
+	def stream_pdf_daily_rows(
+		self,
+		pdf_path: str,
+		progress_callback: Optional[Callable[[int, int, Dict[str, Any]], None]] = None,
+	) -> Generator[Dict[str, Any], None, None]:
+		"""
+		High-scale generator yielding daily Job Card row dicts page-by-page.
+		Each row contains all 15 Job Card columns (omits SL NO).
+		"""
+		doc = pymupdf.open(pdf_path)
+		total_pages = len(doc)
+
+		for page_idx in range(total_pages):
+			page = doc.load_page(page_idx)
+			metadata, daily_rows = self.parse_page_daily_rows(page, page_number=page_idx + 1)
+			del page
+
+			if progress_callback:
+				progress_callback(page_idx + 1, total_pages, metadata)
+
+			for row in daily_rows:
+				yield row
+
+		doc.close()

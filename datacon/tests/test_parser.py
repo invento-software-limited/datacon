@@ -1,0 +1,306 @@
+# Copyright (c) 2026, Invento Software Limited and contributors
+# For license information, please see license.txt
+
+import csv
+import os
+import tempfile
+import unittest
+import openpyxl
+import pymupdf
+import frappe
+from frappe.tests import IntegrationTestCase
+from datacon.exporter import CheckinExporter
+from datacon.importer import BulkCheckinImporter
+from datacon.parser import JobCardParser, normalize_date, normalize_datetime
+
+
+def create_sample_job_card_pdf(file_path: str, pages_count: int = 1):
+	"""Generates a synthetic multi-page Farseeing Knit Composite Job Card PDF."""
+	doc = pymupdf.open()
+	for p in range(pages_count):
+		emp_id = f"FKCOFF{p + 38:05d}"
+		page = doc.new_page(width=595, height=842)
+
+		# Header
+		page.insert_text((50, 40), "SHANGU GROUP   Farseeing Knit Composite Ltd.", fontsize=11)
+		page.insert_text((50, 55), "Faridpur, Telihati, Sreepur, Gazipur, Dhaka.", fontsize=8)
+		page.insert_text((50, 75), "Job Card Details", fontsize=11)
+		page.insert_text((420, 75), "Report Date: Sep, 26", fontsize=8)
+		page.insert_text((420, 90), "Print Date:  15/10/26", fontsize=8)
+
+		# Employee Box
+		page.insert_text((60, 115), f"Employee ID : {emp_id}          Name : MD SIRAZUL ISLAM", fontsize=9)
+		page.insert_text((60, 130), "Business Unit : ACCOUNTS                 Jobtitle : OFFICER", fontsize=9)
+		page.insert_text((60, 145), "Line : Line-01                           Join Date : 01-NOV-15", fontsize=9)
+
+		# Table Header
+		y = 175
+		page.insert_text((50, y), "SL NO   DATE       IN-TIME              OUT TIME             STATUS", fontsize=8)
+		y += 14
+
+		# 30 day rows matching sample layout
+		for d in range(1, 31):
+			date_str = f"{d:02d}/09/26"
+			if d in (11, 18, 25):
+				row_str = f"{d:2d}      {date_str}                                            Off Day"
+			elif d == 12:
+				row_str = f"{d:2d}      {date_str}                                            Holiday"
+			elif d in (13, 14, 15):
+				row_str = f"{d:2d}      {date_str}                                            Leave: SL (8)"
+			elif d == 17:
+				# IN punch only (missed out punch)
+				row_str = f"{d:2d}      {date_str}   {date_str} 08:00:54                        Present"
+			else:
+				# Full IN and OUT punches
+				row_str = f"{d:2d}      {date_str}   {date_str} 07:56:13  {date_str} 18:44:11   Present"
+			page.insert_text((50, y), row_str, fontsize=7)
+			y += 13
+
+	doc.save(file_path)
+	doc.close()
+
+
+class TestDataConParser(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		self.temp_dir = tempfile.mkdtemp()
+		self.sample_pdf = os.path.join(self.temp_dir, "sample_job_card.pdf")
+		create_sample_job_card_pdf(self.sample_pdf, pages_count=2)
+
+	def tearDown(self):
+		super().tearDown()
+		# Clean up temp files
+		if os.path.exists(self.temp_dir):
+			for root, dirs, files in os.walk(self.temp_dir, topdown=False):
+				for name in files:
+					os.remove(os.path.join(root, name))
+				for name in dirs:
+					os.rmdir(os.path.join(root, name))
+			os.rmdir(self.temp_dir)
+
+		# Clean up any test employee checkins created
+		frappe.db.delete("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
+		frappe.db.commit()
+
+	def test_datetime_normalization(self):
+		self.assertEqual(normalize_datetime("01/09/26 07:56:13"), "2026-09-01 07:56:13")
+		self.assertEqual(normalize_datetime("01/09/26 18:44:11"), "2026-09-01 18:44:11")
+		self.assertEqual(normalize_datetime("15/10/2026 08:00"), "2026-10-15 08:00:00")
+		self.assertEqual(normalize_date("01/09/26"), "2026-09-01")
+		self.assertIsNone(normalize_datetime("invalid-date"))
+		self.assertIsNone(normalize_datetime(""))
+
+	def test_stream_pdf_checkins(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		self.assertTrue(len(records) > 0)
+		# 2 pages: each page has 23 working days with 2 punches (except day 17 with 1 punch)
+		# = 22 * 2 + 1 = 45 punches per page -> 90 punches total
+		self.assertEqual(len(records), 90)
+
+		# Check first employee records
+		p1_in = records[0]
+		self.assertEqual(p1_in["employee"], "FKCOFF00038")
+		self.assertEqual(p1_in["log_type"], "IN")
+		self.assertEqual(p1_in["time"], "2026-09-01 07:56:13")
+		self.assertEqual(p1_in["device_id"], "Test-JobCard-Parser")
+		self.assertEqual(p1_in["employee_name"], "MD SIRAZUL ISLAM")
+		self.assertEqual(p1_in["business_unit"], "ACCOUNTS")
+
+		p1_out = records[1]
+		self.assertEqual(p1_out["employee"], "FKCOFF00038")
+		self.assertEqual(p1_out["log_type"], "OUT")
+		self.assertEqual(p1_out["time"], "2026-09-01 18:44:11")
+
+		# Check second employee records
+		emp2_records = [r for r in records if r["employee"] == "FKCOFF00039"]
+		self.assertEqual(len(emp2_records), 45)
+
+	def test_excel_export_and_splitting(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		exporter = CheckinExporter(mode="standard")
+		xlsx_base = os.path.join(self.temp_dir, "export.xlsx")
+
+		# Test splitting with batch_size = 50 (90 records -> 2 files)
+		files, count = exporter.export_to_excel(records, xlsx_base, batch_size=50)
+		self.assertEqual(count, 90)
+		self.assertEqual(len(files), 2)
+		self.assertTrue(os.path.exists(files[0]))
+		self.assertTrue(os.path.exists(files[1]))
+
+		# Inspect first Excel file
+		wb = openpyxl.load_workbook(files[0])
+		self.assertIn("Employee Checkin", wb.sheetnames)
+		ws = wb["Employee Checkin"]
+		headers = [cell.value for cell in ws[1]]
+		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
+		row2 = [cell.value for cell in ws[2]]
+		self.assertEqual(row2[:4], ["FKCOFF00038", "IN", "2026-09-01 07:56:13", "Test-JobCard-Parser"])
+		wb.close()
+
+	def test_csv_export(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		exporter = CheckinExporter(mode="standard")
+		csv_path = os.path.join(self.temp_dir, "export.csv")
+		files, count = exporter.export_to_csv(records, csv_path)
+
+		self.assertEqual(count, 90)
+		self.assertEqual(len(files), 1)
+		self.assertTrue(os.path.exists(files[0]))
+
+		with open(files[0], "r", encoding="utf-8") as f:
+			reader = list(csv.reader(f))
+			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
+			self.assertEqual(reader[1][:4], ["FKCOFF00038", "IN", "2026-09-01 07:56:13", "Test-JobCard-Parser"])
+			self.assertEqual(len(reader), 91)  # 1 header + 90 rows
+
+	def test_bulk_db_import_and_deduplication(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		importer = BulkCheckinImporter(
+			chunk_size=1000,
+			user="Administrator",
+			skip_duplicates=True,
+		)
+
+		# First run: should insert all 90 checkins
+		res1 = importer.bulk_import(records)
+		self.assertEqual(res1["total_processed"], 90)
+		self.assertEqual(res1["inserted"], 90)
+		self.assertEqual(res1["skipped_duplicates"], 0)
+
+		# Verify records in database
+		db_count = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
+		self.assertEqual(db_count, 90)
+
+		# Second run (idempotency test): should skip all 90 duplicates
+		res2 = importer.bulk_import(records)
+		self.assertEqual(res2["total_processed"], 90)
+		self.assertEqual(res2["inserted"], 0)
+		self.assertEqual(res2["skipped_duplicates"], 90)
+
+		# Total in DB should still be exactly 90
+		db_count_after = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
+		self.assertEqual(db_count_after, 90)
+
+	def test_job_card_all_columns_export_omits_sl_no(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		daily_rows = list(parser.stream_pdf_daily_rows(self.sample_pdf))
+
+		# 2 pages * 30 days = 60 daily rows
+		self.assertEqual(len(daily_rows), 60)
+
+		exporter = CheckinExporter(mode="job_card")
+		xlsx_base = os.path.join(self.temp_dir, "export_full_job_card.xlsx")
+		files, count = exporter.export_to_excel(daily_rows, xlsx_base)
+
+		self.assertEqual(count, 60)
+		self.assertEqual(len(files), 1)
+
+		wb = openpyxl.load_workbook(files[0])
+		self.assertIn("Job Card Details", wb.sheetnames)
+		ws = wb["Job Card Details"]
+		headers = [cell.value for cell in ws[1]]
+
+		# Assert all 15 columns are present
+		expected_headers = [
+			"Employee ID",
+			"Employee Name",
+			"Business Unit",
+			"Jobtitle",
+			"Line",
+			"Join Date",
+			"Date",
+			"IN TIME",
+			"OUT TIME",
+			"Late (Min)",
+			"Exit Early (Min)",
+			"Lunch Out",
+			"Lunch IN",
+			"OT HR",
+			"Status",
+		]
+		self.assertEqual(headers, expected_headers)
+
+		# Explicitly assert SL NO is not present
+		self.assertNotIn("SL NO", headers)
+		self.assertNotIn("SL", headers)
+		self.assertNotIn("Sl No", headers)
+
+		# Verify sample data row
+		row2 = [cell.value for cell in ws[2]]
+		self.assertEqual(row2[0], "FKCOFF00038")
+		self.assertEqual(row2[1], "MD SIRAZUL ISLAM")
+		self.assertEqual(row2[2], "ACCOUNTS")
+		self.assertEqual(row2[3], "OFFICER")
+		self.assertEqual(row2[6], "01/09/26")
+		self.assertEqual(row2[14], "Present")
+		wb.close()
+
+	def test_exporter_custom_selected_columns(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		daily_rows = list(parser.stream_pdf_daily_rows(self.sample_pdf))
+
+		# Custom selection of only 4 columns
+		selected = [
+			{"key": "employee_id", "label": "ID"},
+			{"key": "employee_name", "label": "Name"},
+			{"key": "date", "label": "Punch Date"},
+			{"key": "status", "label": "Attendance Status"},
+		]
+		exporter = CheckinExporter(mode="job_card", selected_columns=selected)
+		xlsx_base = os.path.join(self.temp_dir, "export_selected.xlsx")
+		files, count = exporter.export_to_excel(daily_rows, xlsx_base)
+
+		self.assertEqual(count, 60)
+		wb = openpyxl.load_workbook(files[0])
+		ws = wb["Job Card Details"]
+		headers = [cell.value for cell in ws[1]]
+		self.assertEqual(headers, ["ID", "Name", "Punch Date", "Attendance Status"])
+		self.assertEqual(len(headers), 4)
+
+		row2 = [cell.value for cell in ws[2]]
+		self.assertEqual(row2, ["FKCOFF00038", "MD SIRAZUL ISLAM", "01/09/26", "Present"])
+		wb.close()
+
+	def test_data_converter_doctype(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"title": "Test Farseeing Job Card",
+			"server_file_path": self.sample_pdf,
+			"data_format": "As in PDF",
+			"export_format": "Excel (.xlsx)",
+			"device_id": "Test-JobCard-Parser",
+			"batch_size": 500000,
+		}).insert()
+
+		try:
+			# Test preview API before conversion
+			preview = converter.get_preview_data()
+			self.assertTrue(preview.get("success"))
+			self.assertEqual(preview.get("total_pages"), 2)
+			self.assertEqual(preview.get("metadata", {}).get("employee_id"), "FKCOFF00038")
+			self.assertTrue(len(preview.get("rows", [])) > 0)
+			self.assertTrue(len(preview.get("all_columns", [])) >= 15)
+
+			converter.run_conversion_process()
+			converter.reload()
+
+			self.assertEqual(converter.status, "Completed")
+			# In full job card mode, 2 pages * 30 days = 60 daily rows
+			self.assertEqual(converter.total_records, 60)
+			self.assertEqual(converter.unique_employees, 2)
+			self.assertTrue(bool(converter.primary_output_file))
+			self.assertEqual(len(converter.output_files), 1)
+			self.assertIn(".xlsx", converter.output_files[0].file)
+		finally:
+			converter.delete()
+			frappe.db.commit()
+
+

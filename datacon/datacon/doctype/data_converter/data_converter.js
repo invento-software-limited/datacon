@@ -1,0 +1,478 @@
+// Copyright (c) 2026, Invento Software Limited and contributors
+// For license information, please see license.txt
+
+function render_conversion_progress(frm, pct, current_file, current_page, total_pages, records) {
+	let safe_pct = flt(pct, 1);
+
+	// Enforce strict monotonicity: progress NEVER goes backwards
+	if (frm.doc.status === "Processing" || frm.doc.status === "Queued") {
+		frm._max_progress_pct = Math.max(frm._max_progress_pct || 0, safe_pct);
+		safe_pct = frm._max_progress_pct;
+	}
+
+	frm._max_current_page = Math.max(frm._max_current_page || 0, current_page || 0);
+	frm._max_records = Math.max(frm._max_records || 0, records || 0);
+
+	const progress_title = __("Converting Job Cards");
+	const records_str = (frm._max_records || 0).toLocaleString();
+	const display_page = frm._max_current_page || current_page || 0;
+
+	const desc = `${safe_pct}% ` + __("Completed") + " — " + (current_file
+		? `[${current_file}] ` + __("Page {0} of {1} ({2} rows extracted)", [display_page, total_pages, records_str])
+		: __("Page {0} of {1} ({2} rows extracted)", [display_page, total_pages, records_str]));
+
+	// Inline dashboard progress bar only — no modal popup
+	frm.dashboard.show_progress(progress_title, safe_pct, desc);
+
+	// Enhance progress bar with clear percentage text inside the bar and in the title
+	const chart = frm.dashboard._progress_map && frm.dashboard._progress_map[progress_title];
+	if (chart) {
+		chart.find(".progress-title").html(
+			`<b>${progress_title}: <span style="color: var(--primary, #097C52); font-size: 1.15em; font-weight: 700;">${safe_pct}%</span></b>`
+		);
+		chart.find(".progress-bar")
+			.text(`${safe_pct}%`)
+			.css({
+				"font-weight": "bold",
+				"font-size": "11px",
+				"line-height": "16px",
+				"text-align": "center",
+				"color": "#ffffff",
+				"display": "flex",
+				"align-items": "center",
+				"justify-content": "center",
+				"min-width": "2.5em"
+			});
+	}
+
+	// Update the page header indicator pill with percentage
+	frm.page.set_indicator(__("Processing: {0}%", [safe_pct]), "orange");
+
+	// Live update form fields without dirtying the form
+	if (frm.doc.progress_percent !== safe_pct) {
+		frm.doc.progress_percent = safe_pct;
+		frm.refresh_field("progress_percent");
+	}
+	if (display_page && frm.doc.current_page !== display_page) {
+		frm.doc.current_page = display_page;
+		frm.refresh_field("current_page");
+	}
+	if (frm._max_records && frm.doc.total_records !== frm._max_records) {
+		frm.doc.total_records = frm._max_records;
+		frm.refresh_field("total_records");
+	}
+}
+
+function render_data_preview(frm) {
+	const wrapper = frm.fields_dict.preview_html && frm.fields_dict.preview_html.$wrapper;
+	if (!wrapper) return;
+
+	if (!frm.doc.pdf_file && !frm.doc.server_file_path) {
+		wrapper.html(`
+			<div style="padding: 24px; text-align: center; background: var(--bg-light-gray, #f8fafc); border: 1.5px dashed var(--border-color, #d1d5db); border-radius: 8px; margin: 10px 0;">
+				<i class="fa fa-file-pdf-o" style="font-size: 32px; color: var(--text-muted, #94a3b8); margin-bottom: 8px;"></i>
+				<h5 style="color: var(--text-color, #334155); margin: 6px 0;">${__("No PDF Selected for Preview")}</h5>
+				<p style="color: var(--text-muted, #64748b); font-size: 13px; margin: 0;">${__("Upload a Job Card PDF or enter a server file path above to preview extracted data and toggle columns.")}</p>
+			</div>
+		`);
+		return;
+	}
+
+	wrapper.html(`
+		<div style="padding: 24px; text-align: center; background: var(--bg-light-gray, #f8fafc); border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; margin: 10px 0;">
+			<i class="fa fa-spinner fa-spin" style="font-size: 24px; color: var(--primary, #097C52); margin-bottom: 8px;"></i>
+			<div style="font-size: 13px; color: var(--text-muted, #64748b);">${__("Extracting sample records from PDF...")}</div>
+		</div>
+	`);
+
+	frm.call("get_preview_data").then((r) => {
+		const res = r.message;
+		if (!res || res.error) {
+			wrapper.html(`
+				<div style="padding: 16px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; color: #991b1b; font-size: 13px; margin: 10px 0;">
+					<i class="fa fa-exclamation-circle"></i> <b>${__("Preview Error")}:</b> ${frappe.utils.escape_html(res ? res.error : "Failed to load preview")}
+				</div>
+			`);
+			return;
+		}
+
+		frm._preview_cache = res;
+		render_preview_dom(frm, res);
+	});
+}
+
+function render_preview_dom(frm, res) {
+	const wrapper = frm.fields_dict.preview_html && frm.fields_dict.preview_html.$wrapper;
+	if (!wrapper) return;
+
+	const meta = res.metadata || {};
+	const all_cols = res.all_columns || [];
+	const rows = res.rows || [];
+	const fmt = res.data_format || "As in PDF";
+
+	// Synchronize child table if empty
+	if (!frm.doc.columns || frm.doc.columns.length === 0) {
+		frm.doc.columns = [];
+		all_cols.forEach((c) => {
+			frm.add_child("columns", {
+				column_key: c.column_key,
+				column_label: c.column_label,
+				include: 1
+			});
+		});
+		frm.refresh_field("columns");
+	}
+
+	// Build map of included columns
+	const included_keys = new Set();
+	const label_map = {};
+	(frm.doc.columns || []).forEach((c) => {
+		if (c.include) included_keys.add(c.column_key);
+		label_map[c.column_key] = c.column_label;
+	});
+
+	// Column selection pill badges HTML
+	let pills_html = "";
+	all_cols.forEach((col) => {
+		const is_inc = included_keys.has(col.column_key);
+		const bg = is_inc ? "#097C52" : "#e2e8f0";
+		const text_color = is_inc ? "#ffffff" : "#64748b";
+		const icon = is_inc ? "fa fa-check" : "fa fa-times";
+		const border = is_inc ? "1px solid #075f3e" : "1px solid #cbd5e1";
+
+		pills_html += `
+			<button type="button" class="btn btn-xs col-toggle-pill" data-col="${col.column_key}"
+				style="background: ${bg}; color: ${text_color}; border: ${border}; border-radius: 16px; padding: 4px 10px; margin: 3px; font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.15s ease;">
+				<i class="${icon}" style="margin-right: 4px;"></i>${frappe.utils.escape_html(col.column_label)}
+			</button>
+		`;
+	});
+
+	// Build table headers
+	const active_cols = all_cols.filter(c => included_keys.has(c.column_key));
+	let thead_html = `<tr><th style="width: 40px; text-align: center; background: #f1f5f9; color: #475569; font-size: 11px; border: 1px solid #e2e8f0;">#</th>`;
+	active_cols.forEach(col => {
+		const disp_label = label_map[col.column_key] || col.column_label;
+		thead_html += `<th style="background: #f1f5f9; color: #334155; font-size: 11px; font-weight: 700; white-space: nowrap; border: 1px solid #e2e8f0; padding: 8px 10px;">${frappe.utils.escape_html(disp_label)}</th>`;
+	});
+	thead_html += `</tr>`;
+
+	// Build table body rows
+	let tbody_html = "";
+	if (rows.length === 0) {
+		tbody_html = `<tr><td colspan="${active_cols.length + 1}" style="text-align: center; padding: 20px; color: #94a3b8;">${__("No records found on Page 1")}</td></tr>`;
+	} else {
+		rows.forEach((r, idx) => {
+			tbody_html += `<tr style="${idx % 2 === 1 ? 'background: #f8fafc;' : ''}">`;
+			tbody_html += `<td style="text-align: center; font-size: 11px; color: #94a3b8; border: 1px solid #e2e8f0; font-family: monospace;">${idx + 1}</td>`;
+			active_cols.forEach(col => {
+				let val = r[col.column_key];
+				if (col.column_key === "employee" || col.column_key === "employee_id") {
+					val = r.employee || r.employee_id || "";
+				}
+				const val_str = val === null || val === undefined ? "" : String(val);
+				const is_status = col.column_key === "status";
+				let cell_content = frappe.utils.escape_html(val_str);
+
+				if (is_status && val_str) {
+					const badge_color = val_str.toLowerCase().includes("present") ? "background: #dcfce7; color: #166534;" :
+						val_str.toLowerCase().includes("absent") ? "background: #fee2e2; color: #991b1b;" :
+						"background: #fef3c7; color: #92400e;";
+					cell_content = `<span style="display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 10px; font-weight: 600; ${badge_color}">${cell_content}</span>`;
+				}
+
+				tbody_html += `<td style="font-size: 11px; color: #1e293b; border: 1px solid #e2e8f0; padding: 6px 10px; white-space: nowrap;">${cell_content}</td>`;
+			});
+			tbody_html += `</tr>`;
+		});
+	}
+
+	const container_html = `
+		<div class="datacon-preview-card" style="border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px; background: #ffffff; box-shadow: 0 1px 3px rgba(0,0,0,0.05); margin: 10px 0; overflow: hidden;">
+			<!-- Header Banner -->
+			<div style="background: linear-gradient(135deg, #097C52 0%, #0d9488 100%); color: #ffffff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+				<div style="display: flex; align-items: center; gap: 10px;">
+					<i class="fa fa-eye" style="font-size: 16px;"></i>
+					<span style="font-weight: 700; font-size: 13px;">${__("Job Card Data Preview")}</span>
+					<span style="background: rgba(255,255,255,0.25); border-radius: 12px; padding: 2px 8px; font-size: 11px;">${frappe.utils.escape_html(res.file_name || "")} (${(res.total_pages || 0).toLocaleString()} pages)</span>
+					<span style="background: rgba(255,255,255,0.2); border-radius: 12px; padding: 2px 8px; font-size: 11px;">Format: <b>${frappe.utils.escape_html(fmt)}</b></span>
+				</div>
+				<div>
+					<button type="button" class="btn btn-xs btn-default btn-refresh-preview" style="color: #ffffff; background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.3); font-weight: 600;">
+						<i class="fa fa-refresh"></i> ${__("Refresh")}
+					</button>
+				</div>
+			</div>
+
+			<!-- Metadata Bar -->
+			<div style="padding: 10px 16px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 12px; display: flex; flex-wrap: wrap; gap: 16px; color: #475569;">
+				<div><b>${__("Employee ID")}:</b> <span style="color: #097C52; font-weight: 700;">${frappe.utils.escape_html(meta.employee_id || "N/A")}</span></div>
+				<div><b>${__("Name")}:</b> <span style="font-weight: 600;">${frappe.utils.escape_html(meta.employee_name || "N/A")}</span></div>
+				<div><b>${__("Unit / Dept")}:</b> ${frappe.utils.escape_html(meta.business_unit || "N/A")}</div>
+				<div><b>${__("Jobtitle")}:</b> ${frappe.utils.escape_html(meta.jobtitle || "N/A")}</div>
+				<div><b>${__("Line")}:</b> ${frappe.utils.escape_html(meta.line || "Unassigned")}</div>
+				<div><b>${__("Join Date")}:</b> ${frappe.utils.escape_html(meta.join_date || "N/A")}</div>
+			</div>
+
+			<!-- Column Toggle Bar -->
+			<div style="padding: 12px 16px; border-bottom: 1px solid #e2e8f0; background: #ffffff;">
+				<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap: wrap; gap: 8px;">
+					<div style="font-size: 12px; font-weight: 700; color: #334155;">
+						<i class="fa fa-columns" style="color: #097C52;"></i> ${__("Export Columns (Click pill to include/exclude)")}:
+						<span style="font-weight: 400; color: #64748b; font-size: 11px;">(${active_cols.length} of ${all_cols.length} included)</span>
+					</div>
+					<div style="display: flex; gap: 6px;">
+						<button type="button" class="btn btn-xs btn-default btn-select-all-cols" style="font-size: 11px; padding: 2px 8px;">
+							<i class="fa fa-check-square-o"></i> ${__("Select All")}
+						</button>
+						<button type="button" class="btn btn-xs btn-default btn-deselect-all-cols" style="font-size: 11px; padding: 2px 8px;">
+							<i class="fa fa-square-o"></i> ${__("Deselect All")}
+						</button>
+						<button type="button" class="btn btn-xs btn-default btn-reset-default-cols" style="font-size: 11px; padding: 2px 8px;">
+							<i class="fa fa-undo"></i> ${__("Reset Defaults")}
+						</button>
+					</div>
+				</div>
+				<div style="display: flex; flex-wrap: wrap; align-items: center;">
+					${pills_html}
+				</div>
+			</div>
+
+			<!-- Table Content -->
+			<div style="max-height: 380px; overflow-x: auto; overflow-y: auto;">
+				<table class="table table-bordered table-sm" style="margin: 0; border-collapse: collapse; width: 100%;">
+					<thead>${thead_html}</thead>
+					<tbody>${tbody_html}</tbody>
+				</table>
+			</div>
+
+			<!-- Footer -->
+			<div style="padding: 8px 16px; background: #f8fafc; border-top: 1px solid #e2e8f0; font-size: 11px; color: #64748b; display: flex; justify-content: space-between; align-items: center;">
+				<span><i class="fa fa-info-circle"></i> ${__("Showing sample rows from Page 1. Only included columns ({0}) will be written to the output file.", [active_cols.length])}</span>
+				<span>${__("Total Pages: {0}", [(res.total_pages || 0).toLocaleString()])}</span>
+			</div>
+		</div>
+	`;
+
+	wrapper.html(container_html);
+
+	// Bind interactive events
+	wrapper.find(".btn-refresh-preview").on("click", () => {
+		render_data_preview(frm);
+	});
+
+	wrapper.find(".btn-select-all-cols").on("click", () => {
+		(frm.doc.columns || []).forEach(c => { c.include = 1; });
+		frm.refresh_field("columns");
+		render_preview_dom(frm, res);
+	});
+
+	wrapper.find(".btn-deselect-all-cols").on("click", () => {
+		(frm.doc.columns || []).forEach(c => { c.include = 0; });
+		frm.refresh_field("columns");
+		render_preview_dom(frm, res);
+	});
+
+	wrapper.find(".btn-reset-default-cols").on("click", () => {
+		frm.call("populate_default_columns").then(() => {
+			frm.reload_doc().then(() => {
+				render_data_preview(frm);
+			});
+		});
+	});
+
+	wrapper.find(".col-toggle-pill").on("click", function () {
+		const col_key = $(this).attr("data-col");
+		let target_row = (frm.doc.columns || []).find(c => c.column_key === col_key);
+		if (target_row) {
+			target_row.include = target_row.include ? 0 : 1;
+		} else {
+			frm.add_child("columns", {
+				column_key: col_key,
+				column_label: label_map[col_key] || col_key,
+				include: 1
+			});
+		}
+		frm.refresh_field("columns");
+		render_preview_dom(frm, res);
+	});
+}
+
+frappe.ui.form.on("Data Converter", {
+	onload(frm) {
+		// Listen for real-time progress events from background worker or server
+		frappe.realtime.on("data_converter_progress", (data) => {
+			if (data.docname === frm.doc.name) {
+				frm._last_realtime_ts = Date.now();
+				render_conversion_progress(
+					frm,
+					data.percent,
+					data.current_file,
+					data.current_page,
+					data.total_pages,
+					data.records || 0
+				);
+			}
+		});
+
+		frappe.realtime.on("data_converter_completed", (data) => {
+			if (data.docname === frm.doc.name) {
+				frm._max_progress_pct = 100;
+				frm.dashboard.hide_progress(__("Converting Job Cards"));
+				frappe.show_alert({
+					message: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
+					indicator: "green"
+				}, 7);
+				frm.reload_doc();
+			}
+		});
+	},
+
+	pdf_file(frm) {
+		if (frm.doc.pdf_file) {
+			render_data_preview(frm);
+		}
+	},
+
+	server_file_path(frm) {
+		if (frm.doc.server_file_path) {
+			render_data_preview(frm);
+		}
+	},
+
+	data_format(frm) {
+		// When format changes, populate default columns and refresh preview
+		frm.call("populate_default_columns").then(() => {
+			frm.refresh_field("columns");
+			render_data_preview(frm);
+		});
+	},
+
+	refresh(frm) {
+		// Render initial data preview if file is present and not currently converting
+		if (frm.doc.status !== "Processing") {
+			render_data_preview(frm);
+		}
+
+		// Handle progress tracking safely without jumping backwards
+		if (frm.doc.status === "Processing") {
+			const db_pct = flt(frm.doc.progress_percent, 1);
+			if (!frm._max_progress_pct || db_pct > frm._max_progress_pct) {
+				frm._max_progress_pct = db_pct;
+			}
+			const cur = frm.doc.current_page || 0;
+			const tot = frm.doc.total_pages || 0;
+			const rec = frm.doc.total_records || 0;
+			render_conversion_progress(frm, frm._max_progress_pct, null, cur, tot, rec);
+
+			// Safety fallback polling: ONLY poll if WebSocket events have been silent for > 8 seconds
+			clearTimeout(frm._poll_timer);
+			frm._poll_timer = setTimeout(() => {
+				const now = Date.now();
+				if ((frm.doc.status === "Processing" || frm.doc.status === "Queued") && (!frm._last_realtime_ts || (now - frm._last_realtime_ts > 8000))) {
+					frm.reload_doc();
+				}
+			}, 6000);
+		} else if (frm.doc.status === "Queued") {
+			frm.dashboard.set_headline_alert(
+				__("Job is queued in background worker. Waiting for worker to start..."),
+				"yellow"
+			);
+			clearTimeout(frm._poll_timer);
+			frm._poll_timer = setTimeout(() => {
+				if (frm.doc.status === "Queued") {
+					frm.reload_doc();
+				}
+			}, 3000);
+		} else if (frm.doc.status === "Completed") {
+			frm.dashboard.hide_progress(__("Converting Job Cards"));
+
+			let download_btn_html = "";
+			if (frm.doc.primary_output_file) {
+				download_btn_html = ` <a href="${frm.doc.primary_output_file}" target="_blank" class="btn btn-sm btn-primary" style="margin-left: 12px; font-weight: 600;"><i class="fa fa-download"></i> ${__("Download Output File")}</a>`;
+			}
+
+			frm.dashboard.set_headline_alert(
+				`<span>${__("Conversion 100% Completed! Extracted <b>{0}</b> records across <b>{1}</b> distinct employees in {2}s.", [
+					(frm.doc.total_records || 0).toLocaleString(),
+					(frm.doc.unique_employees || 0).toLocaleString(),
+					frm.doc.time_taken || 0
+				])}</span>` + download_btn_html,
+				"green"
+			);
+		} else if (frm.doc.status === "Failed") {
+			frm.dashboard.hide_progress(__("Converting Job Cards"));
+			frm.dashboard.set_headline_alert(
+				__("Conversion Failed. Check execution summary and logs below."),
+				"red"
+			);
+		}
+
+		// Configure action buttons
+		if (frm.doc.status === "Completed" && frm.doc.primary_output_file) {
+			frm.page.set_primary_action(__("Download Output File"), () => {
+				window.open(frm.doc.primary_output_file, "_blank");
+			});
+
+			frm.add_custom_button(__("Re-run Conversion"), () => {
+				frappe.confirm(__("Re-run conversion for this document?"), () => {
+					frm._max_progress_pct = 0;
+					frm._max_current_page = 0;
+					frm._max_records = 0;
+					frm._last_realtime_ts = Date.now();
+					frm.dashboard.clear_headline();
+					render_conversion_progress(frm, 0, null, 0, frm.doc.total_pages || 100, 0);
+					frappe.call({
+						method: "start_conversion",
+						doc: frm.doc,
+						freeze: false,
+						callback: function () { frm.reload_doc(); }
+					});
+				});
+			});
+		} else if (!frm.is_new() && frm.doc.status !== "Processing" && frm.doc.status !== "Queued") {
+			frm.page.set_primary_action(__("Start Conversion"), () => {
+				if (!frm.doc.pdf_file && !frm.doc.server_file_path) {
+					frappe.msgprint(__("Please upload a PDF file or enter a server file/folder path."));
+					return;
+				}
+
+				frappe.confirm(
+					__("Start conversion for <b>{0}</b> with format <b>{1}</b>?", [
+						frm.doc.title || frm.doc.name,
+						frm.doc.data_format || "As in PDF"
+					]),
+					() => {
+						frm._max_progress_pct = 0;
+						frm._max_current_page = 0;
+						frm._max_records = 0;
+						frm._last_realtime_ts = Date.now();
+						frm.dashboard.clear_headline();
+						render_conversion_progress(frm, 0, null, 0, frm.doc.total_pages || 100, 0);
+						frappe.call({
+							method: "start_conversion",
+							doc: frm.doc,
+							freeze: false,
+							callback: function () { frm.reload_doc(); },
+							error: function () { frm.reload_doc(); }
+						});
+					}
+				);
+			});
+		}
+
+		frm.add_custom_button(__("Refresh Preview"), () => {
+			render_data_preview(frm);
+		});
+
+		frm.add_custom_button(__("Refresh Status"), () => {
+			frm.reload_doc();
+		});
+
+		if (frm.doc.primary_output_file) {
+			frm.add_custom_button(__("Download Output File"), () => {
+				window.open(frm.doc.primary_output_file, "_blank");
+			}).addClass("btn-success");
+		}
+	}
+});
