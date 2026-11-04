@@ -357,6 +357,14 @@ class JobCardParser:
 			in_time = timestamps[0] if len(timestamps) > 0 else None
 			out_time = timestamps[1] if len(timestamps) > 1 else None
 
+			# Extract lunch_out and lunch_in if standalone times exist in remainder
+			rem_without_ts = remainder
+			for ts in timestamps:
+				rem_without_ts = rem_without_ts.replace(ts, "")
+			times = re.findall(r"\b(\d{1,2}:\d{2}(?::\d{2})?)\b", rem_without_ts)
+			lunch_out = times[0] if len(times) > 0 else None
+			lunch_in = times[1] if len(times) > 1 else None
+
 			if not status and (in_time or out_time):
 				status = "Present"
 
@@ -365,6 +373,8 @@ class JobCardParser:
 				"date": date_val,
 				"in_time": in_time,
 				"out_time": out_time,
+				"lunch_out": lunch_out,
+				"lunch_in": lunch_in,
 				"status": status,
 			})
 
@@ -442,12 +452,17 @@ class JobCardParser:
 		for r in daily_rows:
 			raw_in = r.get("in_time")
 			raw_out = r.get("out_time")
+			raw_lunch_in = r.get("lunch_in")
+			raw_lunch_out = r.get("lunch_out")
 			status = r.get("status") or "Present"
-			lunch_out = r.get("lunch_out") or ""
-			lunch_in = r.get("lunch_in") or ""
 			raw_date = r.get("date") or ""
+			norm_date = normalize_date(raw_date)
+			if not norm_date and raw_in:
+				norm_in_temp = normalize_datetime(raw_in)
+				if norm_in_temp:
+					norm_date = norm_in_temp.split()[0]
 
-			# Parse IN punch
+			# 1. Parse IN punch
 			if raw_in:
 				norm_in = normalize_datetime(raw_in)
 				if norm_in:
@@ -457,8 +472,6 @@ class JobCardParser:
 						"log_type": "IN",
 						"time": norm_in,
 						"device_id": self.default_device_id,
-						"lunch_out": lunch_out,
-						"lunch_in": lunch_in,
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),
@@ -466,7 +479,7 @@ class JobCardParser:
 						"raw_date": raw_date,
 					})
 
-			# Parse OUT punch
+			# 2. Parse OUT punch
 			if raw_out:
 				norm_out = normalize_datetime(raw_out)
 				if norm_out:
@@ -476,8 +489,44 @@ class JobCardParser:
 						"log_type": "OUT",
 						"time": norm_out,
 						"device_id": self.default_device_id,
-						"lunch_out": lunch_out,
-						"lunch_in": lunch_in,
+						"employee_name": metadata.get("employee_name"),
+						"business_unit": metadata.get("business_unit"),
+						"jobtitle": metadata.get("jobtitle"),
+						"status": status,
+						"raw_date": raw_date,
+					})
+
+			# 3. Parse Lunch IN punch
+			if raw_lunch_in:
+				norm_lunch_in = normalize_datetime(raw_lunch_in)
+				if not norm_lunch_in and norm_date:
+					norm_lunch_in = normalize_datetime(f"{norm_date} {raw_lunch_in}")
+				if norm_lunch_in:
+					checkins.append({
+						"employee": emp_id,
+						"employee_id": emp_id,
+						"log_type": "Lunch IN",
+						"time": norm_lunch_in,
+						"device_id": self.default_device_id,
+						"employee_name": metadata.get("employee_name"),
+						"business_unit": metadata.get("business_unit"),
+						"jobtitle": metadata.get("jobtitle"),
+						"status": status,
+						"raw_date": raw_date,
+					})
+
+			# 4. Parse Lunch Out punch
+			if raw_lunch_out:
+				norm_lunch_out = normalize_datetime(raw_lunch_out)
+				if not norm_lunch_out and norm_date:
+					norm_lunch_out = normalize_datetime(f"{norm_date} {raw_lunch_out}")
+				if norm_lunch_out:
+					checkins.append({
+						"employee": emp_id,
+						"employee_id": emp_id,
+						"log_type": "Lunch Out",
+						"time": norm_lunch_out,
+						"device_id": self.default_device_id,
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),

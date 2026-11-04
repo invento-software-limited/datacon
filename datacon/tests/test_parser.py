@@ -21,6 +21,7 @@ from datacon.parser import (
 )
 from datacon.datacon.doctype.data_converter.data_converter import (
 	browse_server_directory,
+	download_output_files_zip,
 	prepare_folder_upload,
 	save_uploaded_folder_file,
 )
@@ -63,8 +64,8 @@ def create_sample_job_card_pdf(file_path: str, pages_count: int = 1):
 				# IN punch only (missed out punch)
 				row_str = f"{d:2d}      {date_str}   {date_str} 08:00:54                        Present"
 			else:
-				# Full IN and OUT punches
-				row_str = f"{d:2d}      {date_str}   {date_str} 07:56:13  {date_str} 18:44:11   Present"
+				# Full IN and OUT punches with Lunch Out and Lunch IN
+				row_str = f"{d:2d}      {date_str}   {date_str} 07:56:13  {date_str} 18:44:11   13:00   13:53   Present"
 			page.insert_text((50, y), row_str, fontsize=7)
 			y += 13
 
@@ -107,11 +108,11 @@ class TestDataConParser(IntegrationTestCase):
 		records = list(parser.stream_pdf_checkins(self.sample_pdf))
 
 		self.assertTrue(len(records) > 0)
-		# 2 pages: each page has 23 working days with 2 punches (except day 17 with 1 punch)
-		# = 22 * 2 + 1 = 45 punches per page -> 90 punches total
-		self.assertEqual(len(records), 90)
+		# 2 pages: each page has 22 working days with 4 punches (IN, OUT, Lunch IN, Lunch Out)
+		# plus day 17 with 1 punch (missed punches) = 22 * 4 + 1 = 89 punches per page -> 178 punches total
+		self.assertEqual(len(records), 178)
 
-		# Check first employee records
+		# Check first employee records (4 rows for day 1: IN, OUT, Lunch IN, Lunch Out)
 		p1_in = records[0]
 		self.assertEqual(p1_in["employee"], "FKCOFF00038")
 		self.assertEqual(p1_in["log_type"], "IN")
@@ -125,9 +126,19 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(p1_out["log_type"], "OUT")
 		self.assertEqual(p1_out["time"], "2026-09-01 18:44:11")
 
+		p1_lunch_in = records[2]
+		self.assertEqual(p1_lunch_in["employee"], "FKCOFF00038")
+		self.assertEqual(p1_lunch_in["log_type"], "Lunch IN")
+		self.assertEqual(p1_lunch_in["time"], "2026-09-01 13:53:00")
+
+		p1_lunch_out = records[3]
+		self.assertEqual(p1_lunch_out["employee"], "FKCOFF00038")
+		self.assertEqual(p1_lunch_out["log_type"], "Lunch Out")
+		self.assertEqual(p1_lunch_out["time"], "2026-09-01 13:00:00")
+
 		# Check second employee records
 		emp2_records = [r for r in records if r["employee"] == "FKCOFF00039"]
-		self.assertEqual(len(emp2_records), 45)
+		self.assertEqual(len(emp2_records), 89)
 
 	def test_excel_export_and_splitting(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
@@ -136,9 +147,9 @@ class TestDataConParser(IntegrationTestCase):
 		exporter = CheckinExporter(mode="standard")
 		xlsx_base = os.path.join(self.temp_dir, "export.xlsx")
 
-		# Test splitting with batch_size = 50 (90 records -> 2 files)
-		files, count = exporter.export_to_excel(records, xlsx_base, batch_size=50)
-		self.assertEqual(count, 90)
+		# Test splitting with batch_size = 100 (178 records -> 2 files)
+		files, count = exporter.export_to_excel(records, xlsx_base, batch_size=100)
+		self.assertEqual(count, 178)
 		self.assertEqual(len(files), 2)
 		self.assertTrue(os.path.exists(files[0]))
 		self.assertTrue(os.path.exists(files[1]))
@@ -148,9 +159,15 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertIn("Employee Checkin", wb.sheetnames)
 		ws = wb["Employee Checkin"]
 		headers = [cell.value for cell in ws[1]]
-		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
+		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID"])
 		row2 = [cell.value for cell in ws[2]]
 		self.assertEqual(row2[:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
+		row3 = [cell.value for cell in ws[3]]
+		self.assertEqual(row3[:4], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser"])
+		row4 = [cell.value for cell in ws[4]]
+		self.assertEqual(row4[:4], ["FKCOFF00038", "Lunch IN", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser"])
+		row5 = [cell.value for cell in ws[5]]
+		self.assertEqual(row5[:4], ["FKCOFF00038", "Lunch Out", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser"])
 		wb.close()
 
 	def test_csv_export(self):
@@ -161,15 +178,18 @@ class TestDataConParser(IntegrationTestCase):
 		csv_path = os.path.join(self.temp_dir, "export.csv")
 		files, count = exporter.export_to_csv(records, csv_path)
 
-		self.assertEqual(count, 90)
+		self.assertEqual(count, 178)
 		self.assertEqual(len(files), 1)
 		self.assertTrue(os.path.exists(files[0]))
 
 		with open(files[0], "r", encoding="utf-8") as f:
 			reader = list(csv.reader(f))
-			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID", "Lunch Out", "Lunch IN"])
+			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID"])
 			self.assertEqual(reader[1][:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
-			self.assertEqual(len(reader), 91)  # 1 header + 90 rows
+			self.assertEqual(reader[2][:4], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser"])
+			self.assertEqual(reader[3][:4], ["FKCOFF00038", "Lunch IN", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser"])
+			self.assertEqual(reader[4][:4], ["FKCOFF00038", "Lunch Out", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser"])
+			self.assertEqual(len(reader), 179)  # 1 header + 178 rows
 
 	def test_bulk_db_import_and_deduplication(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
@@ -181,25 +201,25 @@ class TestDataConParser(IntegrationTestCase):
 			skip_duplicates=True,
 		)
 
-		# First run: should insert all 90 checkins
+		# First run: should insert all 178 checkins
 		res1 = importer.bulk_import(records)
-		self.assertEqual(res1["total_processed"], 90)
-		self.assertEqual(res1["inserted"], 90)
+		self.assertEqual(res1["total_processed"], 178)
+		self.assertEqual(res1["inserted"], 178)
 		self.assertEqual(res1["skipped_duplicates"], 0)
 
 		# Verify records in database
 		db_count = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
-		self.assertEqual(db_count, 90)
+		self.assertEqual(db_count, 178)
 
-		# Second run (idempotency test): should skip all 90 duplicates
+		# Second run (idempotency test): should skip all 178 duplicates
 		res2 = importer.bulk_import(records)
-		self.assertEqual(res2["total_processed"], 90)
+		self.assertEqual(res2["total_processed"], 178)
 		self.assertEqual(res2["inserted"], 0)
-		self.assertEqual(res2["skipped_duplicates"], 90)
+		self.assertEqual(res2["skipped_duplicates"], 178)
 
-		# Total in DB should still be exactly 90
+		# Total in DB should still be exactly 178
 		db_count_after = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
-		self.assertEqual(db_count_after, 90)
+		self.assertEqual(db_count_after, 178)
 
 	def test_job_card_all_columns_export_omits_sl_no(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
@@ -315,6 +335,45 @@ class TestDataConParser(IntegrationTestCase):
 			converter.delete()
 			frappe.db.commit()
 
+	def test_data_converter_employee_checkin_mode(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"title": "Test Checkin Conversion",
+			"server_file_path": self.sample_pdf,
+			"data_format": "Employee Checkin",
+			"export_format": "Excel (.xlsx)",
+			"device_id": "Test-JobCard-Parser",
+			"batch_size": 500000,
+		}).insert()
+
+		try:
+			preview = converter.get_preview_data()
+			self.assertTrue(preview.get("success"))
+			self.assertEqual(preview.get("total_pages"), 2)
+			# 89 checkin rows on Page 1 (22 days * 4 punches + 1 day with 1 punch)
+			self.assertEqual(len(preview.get("rows", [])), 89)
+			# Assert 4 rows for day 1
+			row_in = preview["rows"][0]
+			row_out = preview["rows"][1]
+			row_lunch_in = preview["rows"][2]
+			row_lunch_out = preview["rows"][3]
+			self.assertEqual(row_in["log_type"], "IN")
+			self.assertEqual(row_out["log_type"], "OUT")
+			self.assertEqual(row_lunch_in["log_type"], "Lunch IN")
+			self.assertEqual(row_lunch_out["log_type"], "Lunch Out")
+
+			converter.run_conversion_process()
+			converter.reload()
+
+			self.assertEqual(converter.status, "Completed")
+			# 2 pages * 89 punches = 178 checkin records
+			self.assertEqual(converter.total_records, 178)
+			self.assertEqual(converter.unique_employees, 2)
+			self.assertTrue(bool(converter.primary_output_file))
+		finally:
+			converter.delete()
+			frappe.db.commit()
+
 	def test_system_date_and_time_formatting(self):
 		# Verify format_date_system and format_datetime_system match Frappe system settings
 		self.assertEqual(format_date_system("01/09/26"), frappe.utils.format_date("2026-09-01"))
@@ -346,5 +405,40 @@ class TestDataConParser(IntegrationTestCase):
 		)
 		self.assertTrue(os.path.exists(saved["file_path"]))
 		self.assertGreater(saved["size"], 0)
+
+	def test_download_all_files_zip(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"title": "Test Zip Download Flow",
+			"server_file_path": self.sample_pdf,
+			"data_format": "As in PDF",
+			"export_format": "Excel (.xlsx)",
+			"device_id": "Test-JobCard-Parser",
+			"batch_size": 500000,
+		}).insert()
+
+		try:
+			converter.run_conversion_process()
+			converter.reload()
+
+			self.assertEqual(converter.status, "Completed")
+			self.assertGreater(len(converter.output_files), 0)
+
+			download_output_files_zip(converter.name)
+
+			self.assertEqual(frappe.response.get("type"), "download")
+			self.assertTrue(frappe.response.get("filename").endswith(".zip"))
+			self.assertIn("Test_Zip_Download_Flow", frappe.response.get("filename"))
+			self.assertGreater(len(frappe.response.get("filecontent", b"")), 0)
+
+			import io
+			import zipfile
+			zf = zipfile.ZipFile(io.BytesIO(frappe.response["filecontent"]))
+			names = zf.namelist()
+			self.assertGreater(len(names), 0)
+			self.assertTrue(names[0].endswith(".xlsx"))
+		finally:
+			converter.delete()
+			frappe.db.commit()
 
 

@@ -179,6 +179,14 @@ function render_preview_dom(frm, res) {
 						val_str.toLowerCase().includes("absent") ? "background: #fee2e2; color: #991b1b;" :
 						"background: #fef3c7; color: #92400e;";
 					cell_content = `<span style="display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 10px; font-weight: 600; ${badge_color}">${cell_content}</span>`;
+				} else if (col.column_key === "log_type" && val_str) {
+					const lt = val_str.toLowerCase();
+					const badge_style = lt === "in" ? "background: #dcfce7; color: #166534;" :
+						lt === "out" ? "background: #fee2e2; color: #991b1b;" :
+						lt.includes("lunch in") ? "background: #ede9fe; color: #5b21b6;" :
+						lt.includes("lunch out") ? "background: #ffedd5; color: #9a3412;" :
+						"background: #f1f5f9; color: #334155;";
+					cell_content = `<span style="display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 700; ${badge_style}">${cell_content}</span>`;
 				}
 
 				tbody_html += `<td style="font-size: 11px; color: #1e293b; border: 1px solid #e2e8f0; padding: 6px 10px; white-space: nowrap;">${cell_content}</td>`;
@@ -326,6 +334,10 @@ frappe.ui.form.on("Data Converter", {
 				frm.reload_doc();
 			}
 		});
+	},
+
+	download_all_zip(frm) {
+		download_all_files_zip(frm);
 	},
 
 	pdf_file(frm) {
@@ -486,8 +498,41 @@ frappe.ui.form.on("Data Converter", {
 
 		// Inject quick action buttons under server_file_path input
 		setup_folder_quick_buttons(frm);
+
+		// Style native Frappe "Download All Files as ZIP" button on Generated Output Files section
+		const has_output_files = frm.doc.status === "Completed" && frm.doc.output_files && frm.doc.output_files.length > 0;
+		frm.toggle_display("download_all_zip", has_output_files);
+		if (has_output_files) {
+			const count = frm.doc.output_files.length;
+			const zip_btn = frm.get_field("download_all_zip");
+			if (zip_btn && zip_btn.$input) {
+				zip_btn.$input.addClass("btn-primary").css({
+					"background": "#097C52",
+					"border-color": "#075f3e",
+					"color": "#ffffff",
+					"font-weight": "700",
+					"font-size": "13px",
+					"padding": "7px 22px",
+					"border-radius": "6px",
+					"box-shadow": "0 1px 3px rgba(0,0,0,0.12)",
+					"margin-bottom": "10px"
+				});
+				zip_btn.$input.html(`<i class="fa fa-download" style="margin-right: 6px;"></i> ${__("Download All Files as ZIP")} (${count} ${count === 1 ? __("file") : __("files")})`);
+			}
+		}
 	}
 });
+
+function download_all_files_zip(frm) {
+	if (!frm.doc || !frm.doc.name) {
+		frappe.msgprint(__("Please save the document before downloading output files."));
+		return;
+	}
+	const url = frappe.urllib.get_full_url(
+		"/api/method/datacon.datacon.doctype.data_converter.data_converter.download_output_files_zip?name=" + encodeURIComponent(frm.doc.name)
+	);
+	window.open(url, "_blank");
+}
 
 function setup_folder_quick_buttons(frm) {
 	const field = frm.fields_dict.server_file_path;

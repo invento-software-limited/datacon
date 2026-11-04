@@ -4,6 +4,7 @@
 import glob
 import importlib
 import os
+import re
 import sys
 import time
 import pymupdf
@@ -29,6 +30,21 @@ def reload_datacon_modules():
 				pass
 
 
+def ensure_checkin_lunch_options():
+	"""Ensures Employee Checkin's log_type options includes Lunch IN and Lunch Out."""
+	try:
+		current_options = frappe.db.get_value(
+			"Property Setter",
+			{"doc_type": "Employee Checkin", "field_name": "log_type", "property": "options"},
+			"value",
+		)
+		if not current_options or "Lunch IN" not in current_options or "Lunch Out" not in current_options:
+			from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+			make_property_setter("Employee Checkin", "log_type", "options", "\nIN\nOUT\nLunch IN\nLunch Out", "Text")
+	except Exception:
+		pass
+
+
 DEFAULT_PDF_COLUMNS = [
 	{"column_key": "employee_id", "column_label": "Employee ID", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
@@ -51,8 +67,6 @@ DEFAULT_CHECKIN_COLUMNS = [
 	{"column_key": "employee", "column_label": "Employee", "include": 1},
 	{"column_key": "log_type", "column_label": "Log Type", "include": 1},
 	{"column_key": "time", "column_label": "Time", "include": 1},
-	{"column_key": "lunch_out", "column_label": "Lunch Out", "include": 1},
-	{"column_key": "lunch_in", "column_label": "Lunch IN", "include": 1},
 	{"column_key": "device_id", "column_label": "Location / Device ID", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
 	{"column_key": "business_unit", "column_label": "Business Unit", "include": 1},
@@ -83,6 +97,9 @@ class DataConverter(Document):
 		# Populate default columns child table if empty
 		if not self.columns:
 			self.populate_default_columns()
+
+		if self.data_format == "Employee Checkin":
+			ensure_checkin_lunch_options()
 
 	@frappe.whitelist()
 	def populate_default_columns(self):
@@ -116,6 +133,7 @@ class DataConverter(Document):
 			return {"error": _("No valid PDF file found for preview.")}
 
 		reload_datacon_modules()
+		ensure_checkin_lunch_options()
 		import datacon.parser
 
 		parser = datacon.parser.JobCardParser(default_device_id=self.device_id or "Farseeing-JobCard")
@@ -129,9 +147,11 @@ class DataConverter(Document):
 			if data_fmt == "As in PDF":
 				meta, rows = parser.parse_page_daily_rows(page, page_number=1)
 				all_cols = DEFAULT_PDF_COLUMNS
+				preview_limit = 31
 			else:
 				meta, rows = parser.parse_page(page, page_number=1)
 				all_cols = DEFAULT_CHECKIN_COLUMNS
+				preview_limit = 124
 
 			doc.close()
 
@@ -152,11 +172,16 @@ class DataConverter(Document):
 				"metadata": meta,
 				"all_columns": all_cols,
 				"included_keys": included_keys,
-				"rows": rows[:31],
+				"rows": rows[:preview_limit],
 			}
 		except Exception as e:
 			frappe.log_error("Data Converter Preview Error", frappe.get_traceback())
 			return {"error": str(e)}
+
+	@frappe.whitelist()
+	def download_all_files_zip(self):
+		"""Whitelisted controller method to download all output files as a ZIP archive."""
+		return generate_output_files_zip_response(self)
 
 	@frappe.whitelist()
 	def start_conversion(self):
@@ -248,6 +273,7 @@ class DataConverter(Document):
 
 			self.db_set("total_pages", total_pages_all)
 			reload_datacon_modules()
+			ensure_checkin_lunch_options()
 			from datacon.parser import JobCardParser
 			from datacon.exporter import CheckinExporter
 			from datacon.importer import BulkCheckinImporter
@@ -365,8 +391,14 @@ class DataConverter(Document):
 
 				for pdf_idx, pdf_path in enumerate(pdf_list, 1):
 					pdf_basename = os.path.splitext(os.path.basename(pdf_path))[0]
-					prefix = "jobcard" if exporter_mode == "job_card" else "checkin"
-					out_base = os.path.join(temp_dir, f"{prefix}_{pdf_basename}_{frappe.generate_hash(length=5)}")
+					clean_basename = re.sub(r"^jobcard[_\-\s]*", "", pdf_basename, flags=re.IGNORECASE).strip("_")
+					clean_basename = clean_basename or "converted"
+
+					if exporter_mode == "job_card":
+						file_stem = f"{clean_basename}_{frappe.generate_hash(length=5)}"
+					else:
+						file_stem = f"checkin_{clean_basename}_{frappe.generate_hash(length=5)}"
+					out_base = os.path.join(temp_dir, file_stem)
 					cb = make_progress_callback(os.path.basename(pdf_path))
 
 					if exporter_mode == "job_card":
@@ -536,3 +568,81 @@ def save_uploaded_folder_file(target_folder: str, file_name: str, content_base64
 	with open(file_path, "wb") as f:
 		f.write(file_bytes)
 	return {"file_path": file_path, "size": len(file_bytes)}
+
+
+@frappe.whitelist()
+def download_output_files_zip(name: str):
+	"""
+	Packages all output files of a Data Converter document into a single ZIP archive
+	and streams it as a direct browser download.
+	"""
+	if not name:
+		frappe.throw(_("Document name is required."))
+
+	doc = frappe.get_doc("Data Converter", name)
+	return generate_output_files_zip_response(doc)
+
+
+def generate_output_files_zip_response(doc: "DataConverter"):
+	doc.check_permission("read")
+
+	if not doc.output_files:
+		frappe.throw(_("No generated output files available to download for this conversion."))
+
+	import io
+	import re
+	import zipfile
+
+	zip_buffer = io.BytesIO()
+	files_added = 0
+
+	with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+		used_names = set()
+		for out_file in doc.output_files:
+			file_url = out_file.file
+			file_name = out_file.file_name or os.path.basename(file_url or "")
+			if not file_url:
+				continue
+
+			# Resolve physical path on disk
+			disk_path = None
+			if file_url.startswith("/private/files/"):
+				fname = file_url.replace("/private/files/", "")
+				p = frappe.get_site_path("private", "files", fname)
+				if os.path.exists(p):
+					disk_path = p
+			elif file_url.startswith("/files/"):
+				fname = file_url.replace("/files/", "")
+				p = frappe.get_site_path("public", "files", fname)
+				if os.path.exists(p):
+					disk_path = p
+
+			if not disk_path:
+				direct_p = frappe.get_site_path(file_url.lstrip("/"))
+				if os.path.exists(direct_p):
+					disk_path = direct_p
+
+			if disk_path and os.path.exists(disk_path):
+				arc_name = re.sub(r"^jobcard[_\-\s]*", "", file_name, flags=re.IGNORECASE).strip("_") or file_name
+				counter = 1
+				base, ext = os.path.splitext(arc_name)
+				while arc_name in used_names:
+					arc_name = f"{base}_{counter}{ext}"
+					counter += 1
+				used_names.add(arc_name)
+
+				zf.write(disk_path, arcname=arc_name)
+				files_added += 1
+
+	if files_added == 0:
+		frappe.throw(_("None of the output files could be located on the server."))
+
+	zip_buffer.seek(0)
+	clean_title = re.sub(r"^jobcard[_\-\s]*", "", doc.title or doc.name, flags=re.IGNORECASE).strip("_")
+	clean_title = re.sub(r"[^a-zA-Z0-9_\-]", "_", clean_title).strip("_") or "output_files"
+	zip_filename = f"{clean_title}_files.zip"
+
+	frappe.response["type"] = "download"
+	frappe.response["filename"] = zip_filename
+	frappe.response["filecontent"] = zip_buffer.getvalue()
+	frappe.response["content_type"] = "application/zip"

@@ -24,6 +24,7 @@
   "batch_size",
   "skip_duplicates",
   "section_break_files",
+  "download_all_zip",
   "output_files",
   "section_break_preview",
   "preview_html",
@@ -242,6 +243,12 @@
    "fieldname": "section_break_files",
    "fieldtype": "Section Break",
    "label": "Generated Output Files"
+  },
+  {
+   "depends_on": "eval:doc.status == 'Completed' && (doc.output_files || []).length > 0",
+   "fieldname": "download_all_zip",
+   "fieldtype": "Button",
+   "label": "Download All Files as ZIP"
   },
   {
    "fieldname": "output_files",
