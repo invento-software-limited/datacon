@@ -183,8 +183,12 @@ function render_preview_dom(frm, res) {
 					const lt = val_str.toLowerCase();
 					const badge_style = lt === "in" ? "background: #dcfce7; color: #166534;" :
 						lt === "out" ? "background: #fee2e2; color: #991b1b;" :
-						lt.includes("lunch in") ? "background: #ede9fe; color: #5b21b6;" :
-						lt.includes("lunch out") ? "background: #ffedd5; color: #9a3412;" :
+						"background: #f1f5f9; color: #334155;";
+					cell_content = `<span style="display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 700; ${badge_style}">${cell_content}</span>`;
+				} else if (col.column_key === "remarks" && val_str) {
+					const rmk = val_str.toLowerCase();
+					const badge_style = rmk.includes("lunch in") ? "background: #ede9fe; color: #5b21b6;" :
+						rmk.includes("lunch out") ? "background: #ffedd5; color: #9a3412;" :
 						"background: #f1f5f9; color: #334155;";
 					cell_content = `<span style="display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 10px; font-weight: 700; ${badge_style}">${cell_content}</span>`;
 				}

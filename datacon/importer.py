@@ -139,7 +139,7 @@ class BulkCheckinImporter:
 					0,  # idx
 					emp,
 					rec.get("employee_name") or "",
-					rec.get("log_type") or "IN",
+					rec.get("log_type") if rec.get("log_type") is not None else "",
 					t,
 					rec.get("device_id") or "Farseeing-JobCard",
 					0,  # skip_auto_attendance

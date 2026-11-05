@@ -116,6 +116,7 @@ class TestDataConParser(IntegrationTestCase):
 		p1_in = records[0]
 		self.assertEqual(p1_in["employee"], "FKCOFF00038")
 		self.assertEqual(p1_in["log_type"], "IN")
+		self.assertEqual(p1_in["remarks"], "")
 		self.assertEqual(p1_in["time"], "2026-09-01 07:56:13")
 		self.assertEqual(p1_in["device_id"], "Test-JobCard-Parser")
 		self.assertEqual(p1_in["employee_name"], "MD SIRAZUL ISLAM")
@@ -124,16 +125,19 @@ class TestDataConParser(IntegrationTestCase):
 		p1_out = records[1]
 		self.assertEqual(p1_out["employee"], "FKCOFF00038")
 		self.assertEqual(p1_out["log_type"], "OUT")
+		self.assertEqual(p1_out["remarks"], "")
 		self.assertEqual(p1_out["time"], "2026-09-01 18:44:11")
 
 		p1_lunch_in = records[2]
 		self.assertEqual(p1_lunch_in["employee"], "FKCOFF00038")
-		self.assertEqual(p1_lunch_in["log_type"], "Lunch IN")
+		self.assertEqual(p1_lunch_in["log_type"], "")
+		self.assertEqual(p1_lunch_in["remarks"], "Lunch IN")
 		self.assertEqual(p1_lunch_in["time"], "2026-09-01 13:53:00")
 
 		p1_lunch_out = records[3]
 		self.assertEqual(p1_lunch_out["employee"], "FKCOFF00038")
-		self.assertEqual(p1_lunch_out["log_type"], "Lunch Out")
+		self.assertEqual(p1_lunch_out["log_type"], "")
+		self.assertEqual(p1_lunch_out["remarks"], "Lunch Out")
 		self.assertEqual(p1_lunch_out["time"], "2026-09-01 13:00:00")
 
 		# Check second employee records
@@ -159,15 +163,15 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertIn("Employee Checkin", wb.sheetnames)
 		ws = wb["Employee Checkin"]
 		headers = [cell.value for cell in ws[1]]
-		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID"])
-		row2 = [cell.value for cell in ws[2]]
-		self.assertEqual(row2[:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
-		row3 = [cell.value for cell in ws[3]]
-		self.assertEqual(row3[:4], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser"])
-		row4 = [cell.value for cell in ws[4]]
-		self.assertEqual(row4[:4], ["FKCOFF00038", "Lunch IN", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser"])
-		row5 = [cell.value for cell in ws[5]]
-		self.assertEqual(row5[:4], ["FKCOFF00038", "Lunch Out", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser"])
+		self.assertEqual(headers, ["Employee", "Log Type", "Time", "Location / Device ID", "Remarks"])
+		row2 = [cell.value or "" for cell in ws[2]]
+		self.assertEqual(row2[:5], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser", ""])
+		row3 = [cell.value or "" for cell in ws[3]]
+		self.assertEqual(row3[:5], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser", ""])
+		row4 = [cell.value or "" for cell in ws[4]]
+		self.assertEqual(row4[:5], ["FKCOFF00038", "", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser", "Lunch IN"])
+		row5 = [cell.value or "" for cell in ws[5]]
+		self.assertEqual(row5[:5], ["FKCOFF00038", "", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser", "Lunch Out"])
 		wb.close()
 
 	def test_csv_export(self):
@@ -184,11 +188,11 @@ class TestDataConParser(IntegrationTestCase):
 
 		with open(files[0], "r", encoding="utf-8") as f:
 			reader = list(csv.reader(f))
-			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID"])
-			self.assertEqual(reader[1][:4], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser"])
-			self.assertEqual(reader[2][:4], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser"])
-			self.assertEqual(reader[3][:4], ["FKCOFF00038", "Lunch IN", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser"])
-			self.assertEqual(reader[4][:4], ["FKCOFF00038", "Lunch Out", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser"])
+			self.assertEqual(reader[0], ["Employee", "Log Type", "Time", "Location / Device ID", "Remarks"])
+			self.assertEqual(reader[1][:5], ["FKCOFF00038", "IN", format_datetime_system("2026-09-01 07:56:13"), "Test-JobCard-Parser", ""])
+			self.assertEqual(reader[2][:5], ["FKCOFF00038", "OUT", format_datetime_system("2026-09-01 18:44:11"), "Test-JobCard-Parser", ""])
+			self.assertEqual(reader[3][:5], ["FKCOFF00038", "", format_datetime_system("2026-09-01 13:53:00"), "Test-JobCard-Parser", "Lunch IN"])
+			self.assertEqual(reader[4][:5], ["FKCOFF00038", "", format_datetime_system("2026-09-01 13:00:00"), "Test-JobCard-Parser", "Lunch Out"])
 			self.assertEqual(len(reader), 179)  # 1 header + 178 rows
 
 	def test_bulk_db_import_and_deduplication(self):
@@ -358,9 +362,13 @@ class TestDataConParser(IntegrationTestCase):
 			row_lunch_in = preview["rows"][2]
 			row_lunch_out = preview["rows"][3]
 			self.assertEqual(row_in["log_type"], "IN")
+			self.assertEqual(row_in["remarks"], "")
 			self.assertEqual(row_out["log_type"], "OUT")
-			self.assertEqual(row_lunch_in["log_type"], "Lunch IN")
-			self.assertEqual(row_lunch_out["log_type"], "Lunch Out")
+			self.assertEqual(row_out["remarks"], "")
+			self.assertEqual(row_lunch_in["log_type"], "")
+			self.assertEqual(row_lunch_in["remarks"], "Lunch IN")
+			self.assertEqual(row_lunch_out["log_type"], "")
+			self.assertEqual(row_lunch_out["remarks"], "Lunch Out")
 
 			converter.run_conversion_process()
 			converter.reload()

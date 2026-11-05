@@ -30,21 +30,6 @@ def reload_datacon_modules():
 				pass
 
 
-def ensure_checkin_lunch_options():
-	"""Ensures Employee Checkin's log_type options includes Lunch IN and Lunch Out."""
-	try:
-		current_options = frappe.db.get_value(
-			"Property Setter",
-			{"doc_type": "Employee Checkin", "field_name": "log_type", "property": "options"},
-			"value",
-		)
-		if not current_options or "Lunch IN" not in current_options or "Lunch Out" not in current_options:
-			from frappe.custom.doctype.property_setter.property_setter import make_property_setter
-			make_property_setter("Employee Checkin", "log_type", "options", "\nIN\nOUT\nLunch IN\nLunch Out", "Text")
-	except Exception:
-		pass
-
-
 DEFAULT_PDF_COLUMNS = [
 	{"column_key": "employee_id", "column_label": "Employee ID", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
@@ -68,6 +53,7 @@ DEFAULT_CHECKIN_COLUMNS = [
 	{"column_key": "log_type", "column_label": "Log Type", "include": 1},
 	{"column_key": "time", "column_label": "Time", "include": 1},
 	{"column_key": "device_id", "column_label": "Location / Device ID", "include": 1},
+	{"column_key": "remarks", "column_label": "Remarks", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
 	{"column_key": "business_unit", "column_label": "Business Unit", "include": 1},
 	{"column_key": "jobtitle", "column_label": "Jobtitle", "include": 1},
@@ -97,9 +83,6 @@ class DataConverter(Document):
 		# Populate default columns child table if empty
 		if not self.columns:
 			self.populate_default_columns()
-
-		if self.data_format == "Employee Checkin":
-			ensure_checkin_lunch_options()
 
 	@frappe.whitelist()
 	def populate_default_columns(self):
@@ -133,7 +116,6 @@ class DataConverter(Document):
 			return {"error": _("No valid PDF file found for preview.")}
 
 		reload_datacon_modules()
-		ensure_checkin_lunch_options()
 		import datacon.parser
 
 		parser = datacon.parser.JobCardParser(default_device_id=self.device_id or "Farseeing-JobCard")
@@ -273,7 +255,6 @@ class DataConverter(Document):
 
 			self.db_set("total_pages", total_pages_all)
 			reload_datacon_modules()
-			ensure_checkin_lunch_options()
 			from datacon.parser import JobCardParser
 			from datacon.exporter import CheckinExporter
 			from datacon.importer import BulkCheckinImporter

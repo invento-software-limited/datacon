@@ -36,6 +36,7 @@ STANDARD_HEADERS = [
 	"Log Type",
 	"Time",
 	"Location / Device ID",
+	"Remarks",
 ]
 
 EXTENDED_HEADERS = [
@@ -43,6 +44,7 @@ EXTENDED_HEADERS = [
 	"Log Type",
 	"Time",
 	"Location / Device ID",
+	"Remarks",
 	"Employee Name",
 	"Business Unit",
 	"Jobtitle",
@@ -94,6 +96,8 @@ class CheckinExporter:
 					v = format_date_system(row.get(k, ""))
 				elif k in ("lunch_out", "lunch_in"):
 					v = format_time_system(row.get(k, ""))
+				elif k == "remarks":
+					v = row.get("remarks", "")
 				else:
 					v = row.get(k, "")
 				vals.append("" if v is None else v)
@@ -105,6 +109,7 @@ class CheckinExporter:
 				row.get("log_type", ""),
 				format_datetime_system(row.get("time", "")),
 				row.get("device_id", ""),
+				row.get("remarks", ""),
 			]
 		elif self.mode == "extended":
 			return [
@@ -112,6 +117,7 @@ class CheckinExporter:
 				row.get("log_type", ""),
 				format_datetime_system(row.get("time", "")),
 				row.get("device_id", ""),
+				row.get("remarks", ""),
 				row.get("employee_name", ""),
 				row.get("business_unit", ""),
 				row.get("jobtitle", ""),
