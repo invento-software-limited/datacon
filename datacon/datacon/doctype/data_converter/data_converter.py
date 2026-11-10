@@ -1,11 +1,12 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
-import glob
 import importlib
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 import pymupdf
 import frappe
@@ -59,6 +60,32 @@ DEFAULT_CHECKIN_COLUMNS = [
 	{"column_key": "jobtitle", "column_label": "Designation", "include": 1},
 	{"column_key": "status", "column_label": "Status", "include": 1},
 ]
+
+
+def is_within(path: str, root: str) -> bool:
+	path, root = os.path.realpath(path), os.path.realpath(root)
+	return path == root or path.startswith(root + os.sep)
+
+
+def can_access_server_path(path: str) -> bool:
+	"""Only System Managers may reach files outside this site's private files."""
+	return "System Manager" in frappe.get_roles() or is_within(path, frappe.get_site_path("private", "files"))
+
+
+def check_server_path_access(path: str):
+	if not can_access_server_path(path):
+		frappe.throw(
+			_("Only a System Manager can use server paths outside this site's private files."),
+			frappe.PermissionError,
+		)
+
+
+def check_converter_access():
+	frappe.has_permission("Data Converter", "write", throw=True)
+
+
+def get_folder_upload_root() -> str:
+	return frappe.get_site_path("private", "files", "datacon_folders")
 
 
 class DataConverter(Document):
@@ -128,10 +155,12 @@ class DataConverter(Document):
 
 			if data_fmt == "As in PDF":
 				meta, rows = parser.parse_page_daily_rows(page, page_number=1)
+				rows = [datacon.parser.format_daily_row(r) for r in rows]
 				all_cols = DEFAULT_PDF_COLUMNS
 				preview_limit = 31
 			else:
 				meta, rows = parser.parse_page(page, page_number=1)
+				rows = [{**r, "time": datacon.parser.format_datetime_system(r["time"])} for r in rows]
 				all_cols = DEFAULT_CHECKIN_COLUMNS
 				preview_limit = 124
 
@@ -168,6 +197,10 @@ class DataConverter(Document):
 	@frappe.whitelist()
 	def start_conversion(self):
 		"""Whitelisted controller method invoked by Form primary action button."""
+		# Background jobs reload the document, so unsaved column choices must be stored first
+		self.save()
+		self.validate_export_columns()
+
 		input_path = self.get_resolved_input_path()
 		if not input_path or not os.path.exists(input_path):
 			frappe.throw(_("Please provide a valid uploaded PDF or server file/folder path."))
@@ -193,6 +226,7 @@ class DataConverter(Document):
 
 	def get_resolved_input_path(self) -> str | None:
 		if self.server_file_path and os.path.exists(self.server_file_path.strip()):
+			check_server_path_access(self.server_file_path.strip())
 			return self.server_file_path.strip()
 
 		if self.pdf_file:
@@ -221,11 +255,28 @@ class DataConverter(Document):
 		if os.path.isfile(input_path):
 			return [input_path] if input_path.lower().endswith(".pdf") else []
 		elif os.path.isdir(input_path):
-			pdfs = sorted(glob.glob(os.path.join(input_path, "**", "*.pdf"), recursive=True))
-			if not pdfs:
-				pdfs = sorted(glob.glob(os.path.join(input_path, "*.pdf")))
-			return pdfs
+			from datacon.parser import find_pdf_files
+
+			return find_pdf_files(input_path)
 		return []
+
+	def validate_export_columns(self):
+		if self.export_format == "Direct Import to Database" or not self.columns:
+			return
+
+		if not any(c.include for c in self.columns):
+			frappe.throw(_("Select at least one column to export."))
+
+	def get_output_file_records(self) -> list[str]:
+		"""File records produced by earlier runs. The uploaded source PDF is not one of them."""
+		filters = {"attached_to_doctype": "Data Converter", "attached_to_name": self.name}
+		if self.pdf_file:
+			filters["file_url"] = ["!=", self.pdf_file]
+		return frappe.get_all("File", filters=filters, pluck="name")
+
+	def remove_output_files(self, file_records: list[str]):
+		for file_record in file_records:
+			frappe.delete_doc("File", file_record, force=True, ignore_permissions=True)
 
 	def save_import_results(self, importer):
 		stats = importer.stats
@@ -261,6 +312,7 @@ class DataConverter(Document):
 	def run_conversion_process(self):
 		start_time = time.time()
 		importer = None
+		output_temp_dir = None
 		self.db_set("status", "Processing")
 		self.db_set("progress_percent", 0)
 		self.db_set("current_page", 0)
@@ -271,20 +323,39 @@ class DataConverter(Document):
 			if not input_path or not os.path.exists(input_path):
 				raise FileNotFoundError(f"Input path not found: {input_path}")
 
-			pdf_list = self.get_target_pdf_list(input_path)
-			if not pdf_list:
+			self.validate_export_columns()
+			previous_outputs = self.get_output_file_records()
+
+			candidate_pdfs = self.get_target_pdf_list(input_path)
+			if not candidate_pdfs:
 				raise FileNotFoundError("No valid .pdf files found in specified path.")
 
-			# Pre-calculate total pages across all files for accurate progress
+			# Count pages for accurate progress, and set aside PDFs that cannot be opened
 			total_pages_all = 0
-			for p in pdf_list:
+			pdf_list = []
+			unreadable_pdfs = []
+			for p in candidate_pdfs:
 				try:
 					doc = pymupdf.open(p)
-					total_pages_all += len(doc)
+					page_count = len(doc)
+					password_protected = doc.needs_pass
 					doc.close()
-				except Exception:
-					total_pages_all += 1
+					if password_protected:
+						raise ValueError("password protected")
+				except Exception as e:
+					unreadable_pdfs.append(f"{os.path.basename(p)}: {e}")
+					continue
+				total_pages_all += page_count
+				pdf_list.append(p)
 
+			if not pdf_list:
+				raise ValueError(f"None of the PDF files could be read. {'; '.join(unreadable_pdfs[:20])}")
+
+			unreadable_note = ""
+			if unreadable_pdfs:
+				unreadable_note = f"\nSkipped Unreadable PDFs: {len(unreadable_pdfs):,}\n" + "\n".join(unreadable_pdfs[:50])
+
+			self.db_set("files_skipped", len(unreadable_pdfs))
 			self.db_set("total_pages", total_pages_all)
 			reload_datacon_modules()
 			from datacon.parser import JobCardParser
@@ -377,6 +448,7 @@ class DataConverter(Document):
 					f"Direct Bulk Import Finished in {elapsed:.2f}s.\n"
 					f"{self.get_import_summary(importer)}\n"
 					f"Unique Employees: {len(unique_employees):,}"
+					f"{unreadable_note}"
 				)
 				self.save_import_results(importer)
 
@@ -387,12 +459,15 @@ class DataConverter(Document):
 				self.db_set("unique_employees", len(unique_employees))
 				self.db_set("time_taken", round(elapsed, 2))
 				self.db_set("log_summary", summary)
+				self.db_set("primary_output_file", None)
+				self.set("output_files", [])
+				self.save()
+				self.remove_output_files(previous_outputs)
 				frappe.db.commit()
 
 			else:
 				# Excel or CSV export
-				temp_dir = frappe.get_site_path("public", "files")
-				os.makedirs(temp_dir, exist_ok=True)
+				temp_dir = output_temp_dir = tempfile.mkdtemp(prefix="datacon_")
 
 				# Clear existing child table
 				self.set("output_files", [])
@@ -411,35 +486,37 @@ class DataConverter(Document):
 
 					if exporter_mode == "job_card":
 						def tracked_daily_generator():
+							nonlocal total_records_count
 							for r in parser.stream_pdf_daily_rows(pdf_path, progress_callback=cb):
 								unique_employees.add(r["employee"])
+								total_records_count += 1
 								yield r
 
 						stream_to_export = tracked_daily_generator()
 					else:
 						def tracked_checkin_generator():
+							nonlocal total_records_count
 							for chk in parser.stream_pdf_checkins(pdf_path, progress_callback=cb):
 								unique_employees.add(chk["employee"])
+								total_records_count += 1
 								yield chk
 
 						stream_to_export = tracked_checkin_generator()
 
 					if "Excel" in (self.export_format or "Excel"):
-						file_paths, count = exporter.export_to_excel(
+						file_paths, _count = exporter.export_to_excel(
 							stream_to_export,
 							f"{out_base}.xlsx",
 							batch_size=self.batch_size or 1000000,
 						)
 					else:
-						file_paths, count = exporter.export_to_csv(
+						file_paths, _count = exporter.export_to_csv(
 							stream_to_export,
 							f"{out_base}.csv",
 							batch_size=self.batch_size or 1000000,
 						)
 
-					total_records_count += count
-
-					for fp in file_paths:
+					for fp, file_rows in zip(file_paths, exporter.file_row_counts):
 						fsize = os.path.getsize(fp)
 						fsize_str = (
 							f"{fsize / 1024:.1f} KB"
@@ -453,13 +530,13 @@ class DataConverter(Document):
 								content=fh.read(),
 								dt="Data Converter",
 								dn=self.name,
-								is_private=0,
+								is_private=1,
 							)
 
 						created_output_files.append({
 							"file_name": os.path.basename(fp),
 							"file": saved_file.file_url,
-							"records_count": count,
+							"records_count": file_rows,
 							"file_size": fsize_str,
 						})
 
@@ -478,6 +555,7 @@ class DataConverter(Document):
 					f"Unique Employees: {len(unique_employees):,}\n"
 					f"Included Columns ({len(active_columns)}): {included_col_names}\n"
 					f"Generated Files: {len(created_output_files)}"
+					f"{unreadable_note}"
 				)
 
 				self.db_set("status", "Completed")
@@ -489,6 +567,7 @@ class DataConverter(Document):
 				self.db_set("primary_output_file", primary_url)
 				self.db_set("log_summary", summary)
 				self.save()
+				self.remove_output_files(previous_outputs)
 				frappe.db.commit()
 
 			# Publish completion event
@@ -509,6 +588,10 @@ class DataConverter(Document):
 			frappe.db.commit()
 			raise e
 
+		finally:
+			if output_temp_dir:
+				shutil.rmtree(output_temp_dir, ignore_errors=True)
+
 
 def execute_conversion_task(data_converter_doc: str):
 	"""Background worker task."""
@@ -524,23 +607,33 @@ def browse_server_directory(target_path: str = ""):
 	Interactive server directory navigator for folder selection.
 	Returns subdirectories, parent directory, and PDF counts.
 	"""
+	from datacon.parser import find_pdf_files
+
+	check_converter_access()
+
 	if not target_path or not os.path.exists(target_path):
 		target_path = frappe.get_site_path("private", "files")
 		if not os.path.exists(target_path):
 			target_path = frappe.get_site_path()
 
+	if os.path.isfile(target_path):
+		target_path = os.path.dirname(target_path)
+
+	check_server_path_access(target_path)
 	target_path = os.path.abspath(target_path)
-	parent_path = os.path.dirname(target_path) if target_path not in ("/", "") else None
+	parent_path = None
+	if target_path != "/" and can_access_server_path(os.path.dirname(target_path)):
+		parent_path = os.path.dirname(target_path)
 
 	subdirs = []
-	pdf_count_here = len(glob.glob(os.path.join(target_path, "*.pdf")))
 
 	try:
+		pdf_count_here = len(find_pdf_files(target_path, recursive=False))
 		entries = sorted(os.scandir(target_path), key=lambda e: e.name.lower())
 		for e in entries:
 			try:
 				if e.is_dir(follow_symlinks=False) and not e.name.startswith("."):
-					sub_pdfs = len(glob.glob(os.path.join(e.path, "*.pdf")))
+					sub_pdfs = len(find_pdf_files(e.path, recursive=False))
 					subdirs.append({
 						"name": e.name,
 						"path": e.path,
@@ -559,27 +652,60 @@ def browse_server_directory(target_path: str = ""):
 	}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def prepare_folder_upload(folder_name: str = ""):
 	"""Creates a dedicated target directory on the server for receiving folder PDF uploads."""
+	check_converter_access()
 	clean_name = "".join(c for c in (folder_name or "uploaded_folder") if c.isalnum() or c in ("-", "_", " ")).strip()
 	ts = int(time.time())
-	folder_path = frappe.get_site_path("private", "files", "datacon_folders", f"{clean_name}_{ts}")
+	folder_path = os.path.join(get_folder_upload_root(), f"{clean_name}_{ts}")
 	os.makedirs(folder_path, exist_ok=True)
 	return {"folder_path": folder_path}
 
 
-@frappe.whitelist()
-def save_uploaded_folder_file(target_folder: str, file_name: str, content_base64: str):
-	"""Saves a single file from the browser folder picker into the target directory."""
+@frappe.whitelist(methods=["POST"])
+def save_uploaded_folder_file(
+	target_folder: str,
+	file_name: str,
+	content_base64: str,
+	relative_path: str = "",
+	chunk_index: int = 0,
+	total_chunks: int = 1,
+):
+	"""
+	Saves one chunk of a file from the browser folder picker. relative_path is the browser's
+	webkitRelativePath: its first segment is the picked folder, the rest keeps subfolders apart.
+	"""
 	import base64
-	if not os.path.exists(target_folder):
-		os.makedirs(target_folder, exist_ok=True)
-	file_path = os.path.join(target_folder, os.path.basename(file_name))
-	file_bytes = base64.b64decode(content_base64)
-	with open(file_path, "wb") as f:
-		f.write(file_bytes)
-	return {"file_path": file_path, "size": len(file_bytes)}
+
+	check_converter_access()
+
+	root = get_folder_upload_root()
+	if not is_within(target_folder, root) or os.path.realpath(target_folder) == os.path.realpath(root):
+		frappe.throw(_("Invalid upload folder."), frappe.PermissionError)
+
+	segments = relative_path.replace("\\", "/").split("/")[1:] if relative_path else [os.path.basename(file_name)]
+	segments = [s for s in segments if s not in ("", ".")]
+	if not segments or ".." in segments or not segments[-1].lower().endswith(".pdf"):
+		frappe.throw(_("Only PDF files inside the selected folder can be uploaded."))
+
+	file_path = os.path.join(target_folder, *segments)
+	if not is_within(file_path, target_folder):
+		frappe.throw(_("Invalid upload path."), frappe.PermissionError)
+
+	os.makedirs(os.path.dirname(file_path), exist_ok=True)
+
+	# A .part file is never picked up for conversion, so a failed upload leaves no half-written PDF
+	chunk_index, total_chunks = int(chunk_index), int(total_chunks)
+	part_path = f"{file_path}.part"
+	with open(part_path, "wb" if chunk_index == 0 else "ab") as f:
+		f.write(base64.b64decode(content_base64))
+
+	size = os.path.getsize(part_path)
+	if chunk_index + 1 >= total_chunks:
+		os.replace(part_path, file_path)
+
+	return {"file_path": file_path, "size": size}
 
 
 @frappe.whitelist()

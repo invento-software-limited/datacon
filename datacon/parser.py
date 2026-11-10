@@ -1,6 +1,7 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
+import os
 import re
 from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
@@ -56,6 +57,19 @@ EMPLOYEE_BOX_ROWS = (
 	(("Business", "Unit"), "business_unit", ("Jobtitle",), "jobtitle"),
 	(("Line",), "line", ("Join", "Date"), "join_date"),
 )
+
+
+def find_pdf_files(directory: str, recursive: bool = True) -> List[str]:
+	"""Sorted .pdf paths in a directory, matching the extension in any letter case."""
+	if not recursive:
+		return sorted(e.path for e in os.scandir(directory) if e.is_file() and e.name.lower().endswith(".pdf"))
+
+	return sorted(
+		os.path.join(root, name)
+		for root, _, names in os.walk(directory)
+		for name in names
+		if name.lower().endswith(".pdf")
+	)
 
 
 def group_words_into_rows(words: Iterable[Tuple], tolerance: float) -> List[List[Tuple]]:
@@ -230,6 +244,19 @@ def format_time_system(t_str: Any) -> str:
 		return format_time(s)
 	except Exception:
 		return s
+
+
+def format_daily_row(row: Dict[str, Any]) -> Dict[str, Any]:
+	"""Returns a daily row with its PDF date and time values in the system display format."""
+	formatted = dict(row)
+	for formatter, keys in (
+		(format_date_system, ("join_date", "date")),
+		(format_datetime_system, ("in_time", "out_time")),
+		(format_time_system, ("lunch_out", "lunch_in")),
+	):
+		for key in keys:
+			formatted[key] = formatter(row.get(key, ""))
+	return formatted
 
 
 class JobCardParser:
@@ -610,6 +637,8 @@ class JobCardParser:
 		Extracts all Job Card daily rows from a page with all columns except SL NO:
 		Employee ID, Name, Business Unit, Jobtitle, Line, Join Date, Date, IN TIME,
 		OUT TIME, Late (Min), Exit Early (Min), Lunch Out, Lunch IN, OT HR, Status.
+		Date and time values stay as printed in the PDF: their day-first order is known,
+		and a system-formatted value cannot be read back reliably. Use format_daily_row to display them.
 		"""
 		text = page.get_text()
 		words = page.get_text("words")
@@ -636,14 +665,14 @@ class JobCardParser:
 					"business_unit": b_unit,
 					"jobtitle": jobtitle,
 					"line": line,
-					"join_date": format_date_system(join_date),
-					"date": format_date_system(d.get("date", "")),
-					"in_time": format_datetime_system(d.get("in_time", "")),
-					"out_time": format_datetime_system(d.get("out_time", "")),
+					"join_date": join_date,
+					"date": d.get("date", ""),
+					"in_time": d.get("in_time", ""),
+					"out_time": d.get("out_time", ""),
 					"late_min": d.get("late_min", ""),
 					"exit_early_min": d.get("exit_early_min", ""),
-					"lunch_out": format_time_system(d.get("lunch_out", "")),
-					"lunch_in": format_time_system(d.get("lunch_in", "")),
+					"lunch_out": d.get("lunch_out", ""),
+					"lunch_in": d.get("lunch_in", ""),
 					"ot_hr": d.get("ot_hr", ""),
 					"status": d.get("status", ""),
 				})
@@ -664,14 +693,14 @@ class JobCardParser:
 					"business_unit": b_unit,
 					"jobtitle": jobtitle,
 					"line": line,
-					"join_date": format_date_system(join_date),
-					"date": format_date_system(r.get("date", "")),
-					"in_time": format_datetime_system(r.get("in_time", "") or ""),
-					"out_time": format_datetime_system(r.get("out_time", "") or ""),
+					"join_date": join_date,
+					"date": r.get("date", ""),
+					"in_time": r.get("in_time", "") or "",
+					"out_time": r.get("out_time", "") or "",
 					"late_min": r.get("late", "") or r.get("late_min", "") or "",
 					"exit_early_min": r.get("exit_early", "") or r.get("exit_early_min", "") or "",
-					"lunch_out": format_time_system(r.get("lunch_out", "") or ""),
-					"lunch_in": format_time_system(r.get("lunch_in", "") or ""),
+					"lunch_out": r.get("lunch_out", "") or "",
+					"lunch_in": r.get("lunch_in", "") or "",
 					"ot_hr": r.get("ot", "") or r.get("ot_hr", "") or "",
 					"status": r.get("status", "") or "",
 				})

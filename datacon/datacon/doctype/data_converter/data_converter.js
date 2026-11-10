@@ -81,8 +81,14 @@ function show_import_results_headline(frm, intro, color) {
 		count(not_found),
 		count(failed)
 	]);
-	const headline_color = color || (!inserted || failed ? "red" : not_found ? "orange" : "green");
-	frm.dashboard.set_headline_alert(`<span>${intro} ${results}</span>`, headline_color);
+	const headline_color = color || (!inserted || failed ? "red" : not_found || frm.doc.files_skipped ? "orange" : "green");
+	frm.dashboard.set_headline_alert(`<span>${intro} ${results}${unreadable_pdfs_note(frm)}</span>`, headline_color);
+}
+
+function unreadable_pdfs_note(frm) {
+	return frm.doc.files_skipped
+		? " " + __("{0} unreadable PDF(s) skipped, see Execution Summary.", [frm.doc.files_skipped])
+		: "";
 }
 
 function render_data_preview(frm) {
@@ -298,20 +304,22 @@ function render_preview_dom(frm, res) {
 	wrapper.find(".btn-select-all-cols").on("click", () => {
 		(frm.doc.columns || []).forEach(c => { c.include = 1; });
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 
 	wrapper.find(".btn-deselect-all-cols").on("click", () => {
 		(frm.doc.columns || []).forEach(c => { c.include = 0; });
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 
 	wrapper.find(".btn-reset-default-cols").on("click", () => {
 		frm.call("populate_default_columns").then(() => {
-			frm.reload_doc().then(() => {
-				render_data_preview(frm);
-			});
+			frm.refresh_field("columns");
+			frm.dirty();
+			render_data_preview(frm);
 		});
 	});
 
@@ -328,6 +336,7 @@ function render_preview_dom(frm, res) {
 			});
 		}
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 }
@@ -434,8 +443,8 @@ frappe.ui.form.on("Data Converter", {
 					(frm.doc.total_records || 0).toLocaleString(),
 					(frm.doc.unique_employees || 0).toLocaleString(),
 					frm.doc.time_taken || 0
-				])}</span>`,
-				"green"
+				])}${unreadable_pdfs_note(frm)}</span>`,
+				frm.doc.files_skipped ? "orange" : "green"
 			);
 		} else if (frm.doc.status === "Failed") {
 			hide_conversion_progress(frm);
@@ -759,6 +768,7 @@ function upload_folder_files_stream(frm, folder_name, files) {
 
 			let uploaded_count = 0;
 			const total_count = files.length;
+			const failed_files = [];
 
 			function update_progress() {
 				const pct = Math.round((uploaded_count / total_count) * 100);
@@ -779,31 +789,61 @@ function upload_folder_files_stream(frm, folder_name, files) {
 			for (let i = 0; i < files.length; i++) {
 				const file = files[i];
 				try {
-					const base64_content = await read_file_as_base64(file);
-					await frappe.call({
-						method: "datacon.datacon.doctype.data_converter.data_converter.save_uploaded_folder_file",
-						args: {
-							target_folder: target_folder,
-							file_name: file.name,
-							content_base64: base64_content
-						}
-					});
+					await upload_file_in_chunks(target_folder, file);
 					uploaded_count++;
 					update_progress();
 				} catch (err) {
 					console.error("Upload failed for:", file.name, err);
+					failed_files.push(file.webkitRelativePath || file.name);
 				}
 			}
 
 			progress_dialog.hide();
-			frm.set_value("server_file_path", target_folder);
-			frappe.show_alert({
-				message: __("Successfully uploaded {0} PDFs into folder!", [uploaded_count]),
-				indicator: "green"
-			}, 7);
-			render_data_preview(frm);
+
+			if (failed_files.length) {
+				frappe.msgprint({
+					title: __("Some PDFs were not uploaded"),
+					message: __("Uploaded {0} of {1} PDFs. Failed: {2}", [
+						uploaded_count,
+						total_count,
+						failed_files.map(frappe.utils.escape_html).join(", ")
+					]),
+					indicator: "red"
+				});
+			} else {
+				frappe.show_alert({
+					message: __("Successfully uploaded {0} PDFs into folder!", [uploaded_count]),
+					indicator: "green"
+				}, 7);
+			}
+
+			if (uploaded_count) {
+				frm.set_value("server_file_path", target_folder);
+				render_data_preview(frm);
+			}
 		}
 	});
+}
+
+async function upload_file_in_chunks(target_folder, file) {
+	// Frappe rejects large form posts, so each file is sent in pieces well under that limit
+	const chunk_bytes = 5 * 1024 * 1024;
+	const total_chunks = Math.max(1, Math.ceil(file.size / chunk_bytes));
+
+	for (let chunk_index = 0; chunk_index < total_chunks; chunk_index++) {
+		const chunk = file.slice(chunk_index * chunk_bytes, (chunk_index + 1) * chunk_bytes);
+		await frappe.call({
+			method: "datacon.datacon.doctype.data_converter.data_converter.save_uploaded_folder_file",
+			args: {
+				target_folder: target_folder,
+				file_name: file.name,
+				relative_path: file.webkitRelativePath || "",
+				content_base64: (await read_file_as_base64(chunk)) || "",
+				chunk_index: chunk_index,
+				total_chunks: total_chunks
+			}
+		});
+	}
 }
 
 function read_file_as_base64(file) {

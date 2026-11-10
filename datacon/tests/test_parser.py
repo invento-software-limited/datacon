@@ -1,8 +1,10 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
+import base64
 import csv
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import datetime
@@ -15,6 +17,7 @@ from datacon.exporter import CheckinExporter
 from datacon.importer import BulkCheckinImporter
 from datacon.parser import (
 	JobCardParser,
+	find_pdf_files,
 	format_date_system,
 	format_datetime_system,
 	format_time_system,
@@ -174,8 +177,8 @@ class TestDataConParser(IntegrationTestCase):
 		_, rows = JobCardParser().parse_page_daily_rows(MergedBlocksPage())
 
 		self.assertEqual(len(rows), 1)
-		self.assertEqual(rows[0]["in_time"], format_datetime_system("09/04/26 06:55:37"))
-		self.assertEqual(rows[0]["out_time"], format_datetime_system("09/04/26 19:59:21"))
+		self.assertEqual(rows[0]["in_time"], "09/04/26 06:55:37")
+		self.assertEqual(rows[0]["out_time"], "09/04/26 19:59:21")
 		self.assertEqual(rows[0]["ot_hr"], "04:00")
 		self.assertEqual(rows[0]["status"], "Present")
 
@@ -555,6 +558,7 @@ class TestDataConParser(IntegrationTestCase):
 
 		# Test folder upload preparation and save
 		prep = prepare_folder_upload("test_batch_folder")
+		self.addCleanup(shutil.rmtree, prep["folder_path"], True)
 		self.assertTrue(os.path.exists(prep["folder_path"]))
 
 		saved = save_uploaded_folder_file(
@@ -564,6 +568,112 @@ class TestDataConParser(IntegrationTestCase):
 		)
 		self.assertTrue(os.path.exists(saved["file_path"]))
 		self.assertGreater(saved["size"], 0)
+
+	def test_folder_upload_keeps_subfolders_and_joins_chunks(self):
+		folder = prepare_folder_upload("test_batch_folder")["folder_path"]
+		self.addCleanup(shutil.rmtree, folder, True)
+
+		for year, content in (("2025", b"a"), ("2026", b"b")):
+			save_uploaded_folder_file(
+				folder,
+				"May.pdf",
+				base64.b64encode(content).decode(),
+				relative_path=f"Picked/{year}/May.pdf",
+			)
+
+		save_uploaded_folder_file(
+			folder, "x.pdf", base64.b64encode(b"12").decode(), relative_path="Picked/x.pdf", total_chunks=2
+		)
+		self.assertFalse(os.path.exists(os.path.join(folder, "x.pdf")))
+		save_uploaded_folder_file(
+			folder,
+			"x.pdf",
+			base64.b64encode(b"34").decode(),
+			relative_path="Picked/x.pdf",
+			chunk_index=1,
+			total_chunks=2,
+		)
+
+		with open(os.path.join(folder, "2025", "May.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"a")
+		with open(os.path.join(folder, "2026", "May.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"b")
+		with open(os.path.join(folder, "x.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"1234")
+
+	def test_folder_upload_stays_inside_upload_folder(self):
+		folder = prepare_folder_upload("test_batch_folder")["folder_path"]
+		self.addCleanup(shutil.rmtree, folder, True)
+
+		with self.assertRaises(frappe.PermissionError):
+			save_uploaded_folder_file(self.temp_dir, "a.pdf", "eA==")
+
+		for relative_path in ("Picked/../../evil.pdf", "Picked/notes.txt"):
+			with self.assertRaises(frappe.ValidationError):
+				save_uploaded_folder_file(folder, "a.pdf", "eA==", relative_path=relative_path)
+
+	def test_uppercase_pdf_extension_is_found(self):
+		shutil.copy(self.sample_pdf, os.path.join(self.temp_dir, "UPPER.PDF"))
+		self.assertEqual(len(find_pdf_files(self.temp_dir)), 2)
+
+	def test_checkin_times_do_not_depend_on_system_date_format(self):
+		for date_format in ("mm-dd-yyyy", "dd.mm.yyyy", "yyyy-mm-dd"):
+			with patch.object(frappe.local, "user_date_format", date_format, create=True):
+				records = list(JobCardParser().stream_pdf_checkins(self.sample_pdf))
+			self.assertEqual(records[0]["time"], "2026-09-01 07:56:13", date_format)
+
+	def run_converter(self, **values):
+		converter = frappe.get_doc({"doctype": "Data Converter", "server_file_path": self.sample_pdf, **values}).insert()
+		self.addCleanup(converter.delete)
+		converter.run_conversion_process()
+		converter.reload()
+		return converter
+
+	def test_outputs_are_private_and_replaced_on_rerun(self):
+		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)")
+		self.assertTrue(converter.output_files[0].file.startswith("/private/files/"))
+
+		converter.run_conversion_process()
+		converter.reload()
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 1)
+		self.assertTrue(os.path.exists(frappe.get_site_path(converter.output_files[0].file.lstrip("/"))))
+
+		converter.export_format = "Direct Import to Database"
+		converter.save()
+		converter.run_conversion_process()
+		converter.reload()
+		self.assertFalse(converter.output_files)
+		self.assertFalse(converter.primary_output_file)
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 0)
+
+	def test_records_count_is_per_split_file(self):
+		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)", batch_size=25)
+		self.assertEqual([f.records_count for f in converter.output_files], [25, 25, 10])
+
+	def test_corrupt_pdf_is_skipped_and_reported(self):
+		with open(os.path.join(self.temp_dir, "bad.pdf"), "wb") as f:
+			f.write(b"not a pdf")
+
+		converter = self.run_converter(
+			server_file_path=self.temp_dir, data_format="As in PDF", export_format="CSV (.csv)"
+		)
+		self.assertEqual(converter.status, "Completed")
+		self.assertEqual(converter.files_skipped, 1)
+		self.assertIn("bad.pdf", converter.log_summary)
+
+	def test_no_export_columns_is_rejected(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"server_file_path": self.sample_pdf,
+			"data_format": "As in PDF",
+			"export_format": "CSV (.csv)",
+		}).insert()
+		self.addCleanup(converter.delete)
+		for column in converter.columns:
+			column.include = 0
+
+		with self.assertRaises(frappe.ValidationError):
+			converter.validate_export_columns()
 
 	def test_download_all_files_zip(self):
 		converter = frappe.get_doc({

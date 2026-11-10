@@ -1,13 +1,12 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
-import glob
 import os
 import sys
 import time
 import click
 from datacon.exporter import CheckinExporter
-from datacon.parser import JobCardParser
+from datacon.parser import JobCardParser, find_pdf_files
 
 
 def get_pdf_files(input_path: str) -> list[str]:
@@ -19,11 +18,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 			click.secho(f"Error: '{input_path}' is not a PDF file.", fg="red")
 			return []
 	elif os.path.isdir(input_path):
-		pdfs = sorted(glob.glob(os.path.join(input_path, "**", "*.pdf"), recursive=True))
-		if not pdfs:
-			# Also check top-level
-			pdfs = sorted(glob.glob(os.path.join(input_path, "*.pdf")))
-		return pdfs
+		return find_pdf_files(input_path)
 	else:
 		click.secho(f"Error: Path '{input_path}' does not exist.", fg="red")
 		return []
