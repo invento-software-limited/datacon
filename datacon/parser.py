@@ -203,7 +203,7 @@ class JobCardParser:
 	Extracts metadata and daily punch timestamps into Frappe Employee Checkin records.
 	"""
 
-	def __init__(self, default_device_id: str = "Farseeing-JobCard"):
+	def __init__(self, default_device_id: str = ""):
 		self.default_device_id = default_device_id
 
 	def parse_metadata_from_text(self, text: str) -> Dict[str, Any]:
@@ -251,7 +251,8 @@ class JobCardParser:
 
 		# Line
 		m = re.search(r"Line\s*[:：]\s*([^\n\r]*?)(?=\s+(?:Join\s*Date|Jobtitle)|$)", text, re.IGNORECASE) or re.search(
-			r"([^\n\r]*?)\s*(?:\n|\s)*Line\s*[:：]?", text, re.IGNORECASE
+			# Case-sensitive: job titles such as "LINE IRON MAN" must not match the "Line" label
+			r"([^\n\r]*?)\s*(?:\n|\s)*\bLine\b\s*[:：]?", text
 		)
 		if m:
 			val = m.group(1).strip()
@@ -305,7 +306,7 @@ class JobCardParser:
 								"employee_name": metadata.get("employee_name"),
 								"business_unit": metadata.get("business_unit"),
 								"jobtitle": metadata.get("jobtitle"),
-								"status": "Present",
+								"status": "",
 								"raw_date": norm.split()[0],
 							})
 				elif 165 <= x0 <= 215:  # OUT punch column
@@ -320,7 +321,7 @@ class JobCardParser:
 								"employee_name": metadata.get("employee_name"),
 								"business_unit": metadata.get("business_unit"),
 								"jobtitle": metadata.get("jobtitle"),
-								"status": "Present",
+								"status": "",
 								"raw_date": norm.split()[0],
 							})
 
@@ -365,7 +366,7 @@ class JobCardParser:
 			lunch_out = times[0] if len(times) > 0 else None
 			lunch_in = times[1] if len(times) > 1 else None
 
-			if not status and (in_time or out_time):
+			if not status and "present" in remainder.lower():
 				status = "Present"
 
 			rows_data.append({
@@ -454,7 +455,7 @@ class JobCardParser:
 			raw_out = r.get("out_time")
 			raw_lunch_in = r.get("lunch_in")
 			raw_lunch_out = r.get("lunch_out")
-			status = r.get("status") or "Present"
+			status = r.get("status") or ""
 			raw_date = r.get("date") or ""
 			norm_date = normalize_date(raw_date)
 			if not norm_date and raw_in:

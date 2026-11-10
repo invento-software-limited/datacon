@@ -63,6 +63,14 @@ function render_conversion_progress(frm, pct, current_file, current_page, total_
 	}
 }
 
+function hide_conversion_progress(frm) {
+	// frm.dashboard.hide_progress throws if the bar was never shown or is already removed
+	const title = __("Converting Job Cards");
+	if (frm.dashboard._progress_map?.[title]) {
+		frm.dashboard.hide_progress(title);
+	}
+}
+
 function render_data_preview(frm) {
 	const wrapper = frm.fields_dict.preview_html && frm.fields_dict.preview_html.$wrapper;
 	if (!wrapper) return;
@@ -218,12 +226,12 @@ function render_preview_dom(frm, res) {
 
 			<!-- Metadata Bar -->
 			<div style="padding: 10px 16px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 12px; display: flex; flex-wrap: wrap; gap: 16px; color: #475569;">
-				<div><b>${__("Employee ID")}:</b> <span style="color: #097C52; font-weight: 700;">${frappe.utils.escape_html(meta.employee_id || "N/A")}</span></div>
-				<div><b>${__("Name")}:</b> <span style="font-weight: 600;">${frappe.utils.escape_html(meta.employee_name || "N/A")}</span></div>
-				<div><b>${__("Unit / Dept")}:</b> ${frappe.utils.escape_html(meta.business_unit || "N/A")}</div>
-				<div><b>${__("Jobtitle")}:</b> ${frappe.utils.escape_html(meta.jobtitle || "N/A")}</div>
-				<div><b>${__("Line")}:</b> ${frappe.utils.escape_html(meta.line || "Unassigned")}</div>
-				<div><b>${__("Join Date")}:</b> ${frappe.utils.escape_html(meta.join_date || "N/A")}</div>
+				<div><b>${__("Employee ID")}:</b> <span style="color: #097C52; font-weight: 700;">${frappe.utils.escape_html(meta.employee_id || "")}</span></div>
+				<div><b>${__("Name")}:</b> <span style="font-weight: 600;">${frappe.utils.escape_html(meta.employee_name || "")}</span></div>
+				<div><b>${__("Department")}:</b> ${frappe.utils.escape_html(meta.business_unit || "")}</div>
+				<div><b>${__("Designation")}:</b> ${frappe.utils.escape_html(meta.jobtitle || "")}</div>
+				<div><b>${__("Line")}:</b> ${frappe.utils.escape_html(meta.line || "")}</div>
+				<div><b>${__("Join Date")}:</b> ${frappe.utils.escape_html(meta.join_date || "")}</div>
 			</div>
 
 			<!-- Column Toggle Bar -->
@@ -330,7 +338,7 @@ frappe.ui.form.on("Data Converter", {
 		frappe.realtime.on("data_converter_completed", (data) => {
 			if (data.docname === frm.doc.name) {
 				frm._max_progress_pct = 100;
-				frm.dashboard.hide_progress(__("Converting Job Cards"));
+				hide_conversion_progress(frm);
 				frappe.show_alert({
 					message: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
 					indicator: "green"
@@ -401,23 +409,18 @@ frappe.ui.form.on("Data Converter", {
 				}
 			}, 3000);
 		} else if (frm.doc.status === "Completed") {
-			frm.dashboard.hide_progress(__("Converting Job Cards"));
-
-			let download_btn_html = "";
-			if (frm.doc.primary_output_file) {
-				download_btn_html = ` <a href="${frm.doc.primary_output_file}" target="_blank" class="btn btn-sm btn-primary" style="margin-left: 12px; font-weight: 600;"><i class="fa fa-download"></i> ${__("Download Output File")}</a>`;
-			}
+			hide_conversion_progress(frm);
 
 			frm.dashboard.set_headline_alert(
 				`<span>${__("Conversion 100% Completed! Extracted <b>{0}</b> records across <b>{1}</b> distinct employees in {2}s.", [
 					(frm.doc.total_records || 0).toLocaleString(),
 					(frm.doc.unique_employees || 0).toLocaleString(),
 					frm.doc.time_taken || 0
-				])}</span>` + download_btn_html,
+				])}</span>`,
 				"green"
 			);
 		} else if (frm.doc.status === "Failed") {
-			frm.dashboard.hide_progress(__("Converting Job Cards"));
+			hide_conversion_progress(frm);
 			frm.dashboard.set_headline_alert(
 				__("Conversion Failed. Check execution summary and logs below."),
 				"red"
@@ -426,9 +429,7 @@ frappe.ui.form.on("Data Converter", {
 
 		// Configure action buttons
 		if (frm.doc.status === "Completed" && frm.doc.primary_output_file) {
-			frm.page.set_primary_action(__("Download Output File"), () => {
-				window.open(frm.doc.primary_output_file, "_blank");
-			});
+			frm.page.clear_primary_action();
 
 			frm.add_custom_button(__("Re-run Conversion"), () => {
 				frappe.confirm(__("Re-run conversion for this document?"), () => {
@@ -493,12 +494,6 @@ frappe.ui.form.on("Data Converter", {
 		frm.add_custom_button(__("Upload Local Folder"), () => {
 			trigger_local_folder_picker(frm);
 		}, __("Select Folder"));
-
-		if (frm.doc.primary_output_file) {
-			frm.add_custom_button(__("Download Output File"), () => {
-				window.open(frm.doc.primary_output_file, "_blank");
-			}).addClass("btn-success");
-		}
 
 		// Inject quick action buttons under server_file_path input
 		setup_folder_quick_buttons(frm);

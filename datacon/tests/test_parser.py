@@ -5,6 +5,8 @@ import csv
 import os
 import tempfile
 import unittest
+from datetime import datetime
+from unittest.mock import patch
 import openpyxl
 import pymupdf
 import frappe
@@ -199,6 +201,14 @@ class TestDataConParser(IntegrationTestCase):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		records = list(parser.stream_pdf_checkins(self.sample_pdf))
 
+		patcher = patch.object(
+			BulkCheckinImporter,
+			"get_known_employees",
+			side_effect=lambda ids: {i: "MD SIRAZUL ISLAM" for i in ids},
+		)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
 		importer = BulkCheckinImporter(
 			chunk_size=1000,
 			user="Administrator",
@@ -225,6 +235,56 @@ class TestDataConParser(IntegrationTestCase):
 		db_count_after = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
 		self.assertEqual(db_count_after, 178)
 
+	def test_bulk_db_import_skips_employees_not_in_system(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		with patch.object(BulkCheckinImporter, "get_known_employees", return_value={}):
+			res = BulkCheckinImporter(chunk_size=1000).bulk_import(records)
+
+		self.assertEqual(res["inserted"], 0)
+		self.assertEqual(res["skipped_unknown_employee"], 178)
+		self.assertEqual(res["unknown_employees"], ["FKCOFF00038", "FKCOFF00039"])
+		self.assertEqual(frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"}), 0)
+
+	def test_bulk_db_import_fills_shift_details(self):
+		record = {
+			"employee": "FKCOFF00038",
+			"log_type": "IN",
+			"time": "2026-09-01 07:56:13",
+			"device_id": "Test-JobCard-Parser",
+		}
+		timing = frappe._dict(
+			shift_type=frappe._dict(name="Test Day Shift"),
+			start_datetime=datetime(2026, 9, 1, 8, 0),
+			end_datetime=datetime(2026, 9, 1, 17, 0),
+			actual_start=datetime(2026, 9, 1, 7, 0),
+			actual_end=datetime(2026, 9, 1, 23, 0),
+			overtime_type=None,
+		)
+
+		with (
+			patch.object(BulkCheckinImporter, "get_known_employees", return_value={"FKCOFF00038": "From Employee"}),
+			patch(
+				"hrms.hr.doctype.shift_assignment.shift_assignment.get_actual_start_end_datetime_of_shift",
+				return_value=timing,
+			),
+		):
+			res = BulkCheckinImporter(chunk_size=1000).bulk_import([record])
+
+		self.assertEqual(res["inserted"], 1)
+		row = frappe.db.get_value(
+			"Employee Checkin",
+			{"device_id": "Test-JobCard-Parser"},
+			["employee_name", "shift", "shift_start", "shift_actual_end", "offshift"],
+			as_dict=True,
+		)
+		self.assertEqual(row.employee_name, "From Employee")
+		self.assertEqual(row.shift, "Test Day Shift")
+		self.assertEqual(row.shift_start, timing.start_datetime)
+		self.assertEqual(row.shift_actual_end, timing.actual_end)
+		self.assertEqual(row.offshift, 0)
+
 	def test_job_card_all_columns_export_omits_sl_no(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		daily_rows = list(parser.stream_pdf_daily_rows(self.sample_pdf))
@@ -248,8 +308,8 @@ class TestDataConParser(IntegrationTestCase):
 		expected_headers = [
 			"Employee ID",
 			"Employee Name",
-			"Business Unit",
-			"Jobtitle",
+			"Department",
+			"Designation",
 			"Line",
 			"Join Date",
 			"Date",

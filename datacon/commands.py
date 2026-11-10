@@ -40,7 +40,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 	default="xlsx",
 	help="Output format: xlsx, csv, or both (default: xlsx)",
 )
-@click.option("--batch-size", "-b", type=int, default=500000, help="Max rows per file (default: 500,000)")
+@click.option("--batch-size", "-b", type=int, default=1000000, help="Max rows per file (default: 1,000,000)")
 @click.option(
 	"--mode",
 	"-m",
@@ -48,7 +48,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 	default="full",
 	help="full (all Job Card columns except SL NO, default), standard (Frappe Data Import), or extended (checkin + metadata)",
 )
-@click.option("--device-id", "-d", default="Farseeing-JobCard", help="Location / Device ID string")
+@click.option("--device-id", "-d", default="", help="Location / Device ID string (blank by default)")
 def datacon_convert(input_path, out, file_format, batch_size, mode, device_id):
 	"""
 	Convert Farseeing / Shangu Group Job Card PDF(s) to Frappe-importable Excel / CSV.
@@ -162,7 +162,7 @@ from frappe.commands import get_site, pass_context
 	default=True,
 	help="Skip duplicate (employee, time) checkins (default: True)",
 )
-@click.option("--device-id", "-d", default="Farseeing-JobCard", help="Location / Device ID string")
+@click.option("--device-id", "-d", default="", help="Location / Device ID string (blank by default)")
 @pass_context
 def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, device_id):
 	"""
@@ -205,6 +205,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	grand_total_processed = 0
 	grand_total_inserted = 0
 	grand_total_skipped = 0
+	grand_total_unknown = 0
 
 	for idx, pdf_path in enumerate(pdf_files, 1):
 		pdf_name = os.path.basename(pdf_path)
@@ -227,6 +228,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 		grand_total_processed += res["total_processed"]
 		grand_total_inserted += res["inserted"]
 		grand_total_skipped += res["skipped_duplicates"]
+		grand_total_unknown += res["skipped_unknown_employee"]
 
 		click.secho(
 			f"     -> Processed: {res['total_processed']:,} | Inserted: {res['inserted']:,} | Skipped Dups: {res['skipped_duplicates']:,}",
@@ -239,6 +241,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	click.secho(f"  Total Processed : {grand_total_processed:,}", fg="green")
 	click.secho(f"  Total Inserted  : {grand_total_inserted:,}", fg="green")
 	click.secho(f"  Total Skipped   : {grand_total_skipped:,}", fg="yellow")
+	click.secho(f"  Employee Not Found : {grand_total_unknown:,} punches skipped", fg="yellow")
 	click.secho(f"=======================================================\n", fg="cyan")
 
 

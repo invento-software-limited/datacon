@@ -16,8 +16,8 @@ from datacon.parser import (
 JOB_CARD_ALL_HEADERS = [
 	"Employee ID",
 	"Employee Name",
-	"Business Unit",
-	"Jobtitle",
+	"Department",
+	"Designation",
 	"Line",
 	"Join Date",
 	"Date",
@@ -46,8 +46,8 @@ EXTENDED_HEADERS = [
 	"Location / Device ID",
 	"Remarks",
 	"Employee Name",
-	"Business Unit",
-	"Jobtitle",
+	"Department",
+	"Designation",
 	"Status",
 ]
 
@@ -146,7 +146,7 @@ class CheckinExporter:
 		self,
 		records: Iterable[Dict[str, Any]],
 		output_base_path: str,
-		batch_size: Optional[int] = 500000,
+		batch_size: Optional[int] = 1000000,
 	) -> Tuple[List[str], int]:
 		"""
 		Streams records to Excel file(s).

@@ -5,7 +5,7 @@ import itertools
 from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 import frappe
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 from datacon.parser import JobCardParser, normalize_datetime
 
 
@@ -53,6 +53,42 @@ class BulkCheckinImporter:
 		records = frappe.db.sql(query, values, as_dict=True)
 		return {(r["employee"], r["formatted_time"]) for r in records}
 
+	def get_known_employees(self, employee_ids: Iterable[str]) -> Dict[str, str]:
+		"""Returns {Employee record name: employee_name} for the IDs that exist as Employee records."""
+		ids = list(set(employee_ids))
+		if not ids:
+			return {}
+
+		rows = frappe.get_all(
+			"Employee",
+			filters={"name": ["in", ids]},
+			fields=["name", "employee_name"],
+			limit_page_length=0,
+		)
+		return {r.name: r.employee_name for r in rows}
+
+	def get_shift_values(self, employee: str, time: str) -> Tuple[Any, ...]:
+		"""
+		Returns the same shift values Employee Checkin.fetch_shift would set, which bulk inserts bypass:
+		(shift, shift_start, shift_end, shift_actual_start, shift_actual_end, overtime_type, offshift).
+		Auto Attendance only processes checkins that have a shift.
+		"""
+		from hrms.hr.doctype.shift_assignment.shift_assignment import get_actual_start_end_datetime_of_shift
+
+		timing = get_actual_start_end_datetime_of_shift(employee, get_datetime(time), True)
+		if not timing:
+			return (None, None, None, None, None, None, 1)
+
+		return (
+			timing.shift_type.name,
+			timing.start_datetime,
+			timing.end_datetime,
+			timing.actual_start,
+			timing.actual_end,
+			timing.overtime_type or None,
+			0,
+		)
+
 	def bulk_import(
 		self,
 		records: Iterable[Dict[str, Any]],
@@ -66,6 +102,8 @@ class BulkCheckinImporter:
 		total_processed = 0
 		inserted = 0
 		skipped_duplicates = 0
+		skipped_unknown_employee = 0
+		unknown_employees = set()
 
 		# We can load checkins in memory for the target batch or window
 		fields = [
@@ -82,6 +120,13 @@ class BulkCheckinImporter:
 			"time",
 			"device_id",
 			"skip_auto_attendance",
+			"shift",
+			"shift_start",
+			"shift_end",
+			"shift_actual_start",
+			"shift_actual_end",
+			"overtime_type",
+			"offshift",
 		]
 
 		chunk = []
@@ -114,11 +159,18 @@ class BulkCheckinImporter:
 				max_t = max(times)
 				existing_pairs = self.get_existing_checkins(min_t, max_t)
 
+			known_employees = self.get_known_employees(b.get("employee") for b in norm_batch if b.get("employee"))
+
 			rows_to_insert = []
 			for rec in norm_batch:
 				emp = rec.get("employee")
 				t = rec.get("time")
 				if not emp or not t:
+					continue
+
+				if emp not in known_employees:
+					skipped_unknown_employee += 1
+					unknown_employees.add(emp)
 					continue
 
 				if self.skip_duplicates and (emp, t) in existing_pairs:
@@ -138,11 +190,12 @@ class BulkCheckinImporter:
 					0,  # docstatus
 					0,  # idx
 					emp,
-					rec.get("employee_name") or "",
+					known_employees[emp] or "",
 					rec.get("log_type") if rec.get("log_type") is not None else "",
 					t,
-					rec.get("device_id") or "Farseeing-JobCard",
+					rec.get("device_id") or "",
 					0,  # skip_auto_attendance
+					*self.get_shift_values(emp, t),
 				))
 
 			if rows_to_insert:
@@ -157,4 +210,6 @@ class BulkCheckinImporter:
 			"total_processed": total_processed,
 			"inserted": inserted,
 			"skipped_duplicates": skipped_duplicates,
+			"skipped_unknown_employee": skipped_unknown_employee,
+			"unknown_employees": sorted(unknown_employees),
 		}

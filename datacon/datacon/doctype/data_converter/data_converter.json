@@ -97,8 +97,7 @@
    "options": "Company"
   },
   {
-   "default": "Farseeing-JobCard",
-   "description": "Location / Device ID saved on each Employee Checkin record",
+   "description": "Optional. Saved as Location / Device ID on every row. Leave blank to keep that column empty.",
    "fieldname": "device_id",
    "fieldtype": "Data",
    "label": "Device ID"
@@ -140,7 +139,7 @@
    "fieldtype": "Column Break"
   },
   {
-   "default": "500000",
+   "default": "1000000",
    "description": "Maximum rows per Excel file (splits automatically if exceeded)",
    "fieldname": "batch_size",
    "fieldtype": "Int",
@@ -148,6 +147,7 @@
   },
   {
    "default": "1",
+   "depends_on": "eval:doc.export_format=='Direct Import to Database'",
    "description": "When importing directly into database, skip existing (employee, time) checkins",
    "fieldname": "skip_duplicates",
    "fieldtype": "Check",

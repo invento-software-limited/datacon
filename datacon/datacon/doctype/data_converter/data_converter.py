@@ -33,8 +33,8 @@ def reload_datacon_modules():
 DEFAULT_PDF_COLUMNS = [
 	{"column_key": "employee_id", "column_label": "Employee ID", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
-	{"column_key": "business_unit", "column_label": "Business Unit", "include": 1},
-	{"column_key": "jobtitle", "column_label": "Jobtitle", "include": 1},
+	{"column_key": "business_unit", "column_label": "Department", "include": 1},
+	{"column_key": "jobtitle", "column_label": "Designation", "include": 1},
 	{"column_key": "line", "column_label": "Line", "include": 1},
 	{"column_key": "join_date", "column_label": "Join Date", "include": 1},
 	{"column_key": "date", "column_label": "Date", "include": 1},
@@ -55,8 +55,8 @@ DEFAULT_CHECKIN_COLUMNS = [
 	{"column_key": "device_id", "column_label": "Location / Device ID", "include": 1},
 	{"column_key": "remarks", "column_label": "Remarks", "include": 1},
 	{"column_key": "employee_name", "column_label": "Employee Name", "include": 1},
-	{"column_key": "business_unit", "column_label": "Business Unit", "include": 1},
-	{"column_key": "jobtitle", "column_label": "Jobtitle", "include": 1},
+	{"column_key": "business_unit", "column_label": "Department", "include": 1},
+	{"column_key": "jobtitle", "column_label": "Designation", "include": 1},
 	{"column_key": "status", "column_label": "Status", "include": 1},
 ]
 
@@ -118,7 +118,7 @@ class DataConverter(Document):
 		reload_datacon_modules()
 		import datacon.parser
 
-		parser = datacon.parser.JobCardParser(default_device_id=self.device_id or "Farseeing-JobCard")
+		parser = datacon.parser.JobCardParser(default_device_id=self.device_id or "")
 		data_fmt = self.data_format or "As in PDF"
 
 		try:
@@ -259,7 +259,7 @@ class DataConverter(Document):
 			from datacon.exporter import CheckinExporter
 			from datacon.importer import BulkCheckinImporter
 
-			parser = JobCardParser(default_device_id=self.device_id or "Farseeing-JobCard")
+			parser = JobCardParser(default_device_id=self.device_id or "")
 			fmt = self.data_format or "As in PDF"
 
 			# Determine included columns
@@ -318,6 +318,8 @@ class DataConverter(Document):
 
 				return _cb
 
+			primary_url = None
+
 			if self.export_format == "Direct Import to Database":
 				importer = BulkCheckinImporter(
 					chunk_size=5000,
@@ -328,6 +330,8 @@ class DataConverter(Document):
 				grand_processed = 0
 				grand_inserted = 0
 				grand_skipped = 0
+				grand_unknown = 0
+				unknown_employees = set()
 
 				for pdf_idx, pdf_path in enumerate(pdf_list, 1):
 					cb = make_progress_callback(os.path.basename(pdf_path))
@@ -344,6 +348,8 @@ class DataConverter(Document):
 					grand_processed += res["total_processed"]
 					grand_inserted += res["inserted"]
 					grand_skipped += res["skipped_duplicates"]
+					grand_unknown += res["skipped_unknown_employee"]
+					unknown_employees.update(res["unknown_employees"])
 
 				elapsed = time.time() - start_time
 				summary = (
@@ -351,8 +357,13 @@ class DataConverter(Document):
 					f"Total Records Processed: {grand_processed:,}\n"
 					f"Inserted: {grand_inserted:,}\n"
 					f"Skipped Duplicates: {grand_skipped:,}\n"
+					f"Skipped Employee Not Found: {grand_unknown:,} punches, {len(unknown_employees):,} Employee IDs\n"
 					f"Unique Employees: {len(unique_employees):,}"
 				)
+				if unknown_employees:
+					listed = sorted(unknown_employees)[:50]
+					more = len(unknown_employees) - len(listed)
+					summary += f"\nEmployee IDs not found: {', '.join(listed)}" + (f" and {more:,} more" if more else "")
 
 				self.db_set("status", "Completed")
 				self.db_set("progress_percent", 100.0)
@@ -361,6 +372,7 @@ class DataConverter(Document):
 				self.db_set("unique_employees", len(unique_employees))
 				self.db_set("time_taken", round(elapsed, 2))
 				self.db_set("log_summary", summary)
+				frappe.db.commit()
 
 			else:
 				# Excel or CSV export
@@ -401,13 +413,13 @@ class DataConverter(Document):
 						file_paths, count = exporter.export_to_excel(
 							stream_to_export,
 							f"{out_base}.xlsx",
-							batch_size=self.batch_size or 500000,
+							batch_size=self.batch_size or 1000000,
 						)
 					else:
 						file_paths, count = exporter.export_to_csv(
 							stream_to_export,
 							f"{out_base}.csv",
-							batch_size=self.batch_size or 500000,
+							batch_size=self.batch_size or 1000000,
 						)
 
 					total_records_count += count
