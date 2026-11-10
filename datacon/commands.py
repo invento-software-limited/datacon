@@ -206,6 +206,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	grand_total_inserted = 0
 	grand_total_skipped = 0
 	grand_total_unknown = 0
+	grand_total_failed = 0
 
 	for idx, pdf_path in enumerate(pdf_files, 1):
 		pdf_name = os.path.basename(pdf_path)
@@ -229,6 +230,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 		grand_total_inserted += res["inserted"]
 		grand_total_skipped += res["skipped_duplicates"]
 		grand_total_unknown += res["skipped_unknown_employee"]
+		grand_total_failed += res["failed"]
 
 		click.secho(
 			f"     -> Processed: {res['total_processed']:,} | Inserted: {res['inserted']:,} | Skipped Dups: {res['skipped_duplicates']:,}",
@@ -242,6 +244,7 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	click.secho(f"  Total Inserted  : {grand_total_inserted:,}", fg="green")
 	click.secho(f"  Total Skipped   : {grand_total_skipped:,}", fg="yellow")
 	click.secho(f"  Employee Not Found : {grand_total_unknown:,} punches skipped", fg="yellow")
+	click.secho(f"  Errors          : {grand_total_failed:,}", fg="red" if grand_total_failed else "green")
 	click.secho(f"=======================================================\n", fg="cyan")
 
 

@@ -146,6 +146,66 @@ class TestDataConParser(IntegrationTestCase):
 		emp2_records = [r for r in records if r["employee"] == "FKCOFF00039"]
 		self.assertEqual(len(emp2_records), 89)
 
+	def test_daily_rows_survive_merged_text_blocks(self):
+		class MergedBlocksPage:
+			"""Reproduces real pages where PyMuPDF returns neighbouring columns as a single text block."""
+
+			def get_text(self, option="text"):
+				if option == "blocks":
+					return [
+						(58.4, 186.1, 95.0, 195.9, "09/04/26\n", 0, 0),
+						(103.0, 186.1, 252.0, 209.3, "09/04/26 06:55:37\n09/04/26 19:59:21\n", 1, 0),
+						(477.2, 186.1, 540.0, 209.3, "04:00\nPresent\n", 2, 0),
+					]
+				if option == "words":
+					return [
+						(25.6, 186.1, 30.0, 195.9, "9", 0, 0, 0),
+						(58.4, 186.1, 95.0, 195.9, "09/04/26", 0, 0, 1),
+						(103.0, 186.1, 137.0, 195.9, "09/04/26", 1, 0, 0),
+						(138.3, 186.1, 172.0, 195.9, "06:55:37", 1, 0, 1),
+						(184.0, 186.1, 218.0, 195.9, "09/04/26", 1, 1, 0),
+						(219.3, 186.1, 252.0, 195.9, "19:59:21", 1, 1, 1),
+						(477.2, 186.1, 500.0, 195.9, "04:00", 2, 0, 0),
+						(506.3, 186.1, 540.0, 195.9, "Present", 2, 1, 0),
+						(30.0, 600.0, 60.0, 610.0, "DAYS", 3, 0, 0),
+					]
+				return "Employee ID : FKC1\nName : TEST\n"
+
+		_, rows = JobCardParser().parse_page_daily_rows(MergedBlocksPage())
+
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(rows[0]["in_time"], format_datetime_system("09/04/26 06:55:37"))
+		self.assertEqual(rows[0]["out_time"], format_datetime_system("09/04/26 19:59:21"))
+		self.assertEqual(rows[0]["ot_hr"], "04:00")
+		self.assertEqual(rows[0]["status"], "Present")
+
+	def test_continuation_page_header_and_first_row(self):
+		class ContinuationPage:
+			"""A card's second page: colon-less labels, no column heading, first row at y=171."""
+
+			def get_text(self, option="text"):
+				if option == "words":
+					box = [
+						(99, ["Employee", "ID", "10084", "Name", "Monirul", "Islam"]),
+						(117, ["Business", "Unit", "ADMINISTRATION", "Jobtitle", "PEON"]),
+						(135, ["Line", "Join", "Date", "03-NOV-18"]),
+					]
+					words = [(30.0 + i * 40, y, 60.0 + i * 40, y + 10, t, 0, 0, i) for y, ts in box for i, t in enumerate(ts)]
+					return words + [
+						(25.6, 171.0, 30.0, 181.0, "47", 1, 0, 0),
+						(58.4, 171.0, 95.0, 181.0, "24/04/19", 1, 0, 1),
+						(506.3, 171.0, 540.0, 181.0, "Present", 1, 0, 2),
+					]
+				return "Employee ID\n47\nName\nMonirul Islam\nLine\n03-NOV-18\nJoin Date\n"
+
+		metadata, rows = JobCardParser().parse_page_daily_rows(ContinuationPage())
+
+		self.assertEqual(metadata["employee_id"], "10084")
+		self.assertEqual(metadata["employee_name"], "Monirul Islam")
+		self.assertIsNone(metadata["line"])
+		self.assertEqual(metadata["join_date"], "03-NOV-18")
+		self.assertEqual([r["status"] for r in rows], ["Present"])
+
 	def test_excel_export_and_splitting(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		records = list(parser.stream_pdf_checkins(self.sample_pdf))
@@ -246,6 +306,37 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(res["skipped_unknown_employee"], 178)
 		self.assertEqual(res["unknown_employees"], ["FKCOFF00038", "FKCOFF00039"])
 		self.assertEqual(frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"}), 0)
+
+	def test_bulk_db_import_counts_errors_and_keeps_totals(self):
+		importer = BulkCheckinImporter(chunk_size=2, skip_duplicates=False)
+		records = [
+			{"employee": "EMP-OK", "log_type": "IN", "time": "2026-09-01 08:00:00"},
+			{"employee": "EMP-OK", "log_type": "OUT", "time": "2026-09-01 18:00:00"},
+			{"employee": "EMP-BAD-SHIFT", "log_type": "IN", "time": "2026-09-02 08:00:00"},
+			{"employee": "EMP-UNKNOWN", "log_type": "IN", "time": "2026-09-02 08:00:00"},
+			{"employee": "", "log_type": "IN", "time": "2026-09-03 08:00:00"},
+		]
+
+		def shift_values(employee, time):
+			if employee == "EMP-BAD-SHIFT":
+				raise ValueError("no shift")
+			return (None, None, None, None, None, None, 1)
+
+		with (
+			patch.object(importer, "get_known_employees", return_value={"EMP-OK": "A", "EMP-BAD-SHIFT": "B"}),
+			patch.object(importer, "get_shift_values", side_effect=shift_values),
+			patch("frappe.db.bulk_insert", side_effect=Exception("insert failed")),
+			patch("frappe.db.rollback"),
+			patch("frappe.log_error"),
+		):
+			result = importer.bulk_import(records)
+
+		self.assertEqual(result["total_processed"], 5)
+		self.assertEqual(result["inserted"], 0)
+		self.assertEqual(result["skipped_unknown_employee"], 1)
+		self.assertEqual(result["failed"], 4)  # batch of 2 + bad shift + punch without employee
+		self.assertEqual(importer.stats, {k: v for k, v in result.items() if k != "unknown_employees"})
+		self.assertEqual(len(importer.error_messages), 3)
 
 	def test_bulk_db_import_fills_shift_details(self):
 		record = {

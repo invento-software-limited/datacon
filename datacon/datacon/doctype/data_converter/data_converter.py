@@ -227,8 +227,40 @@ class DataConverter(Document):
 			return pdfs
 		return []
 
+	def save_import_results(self, importer):
+		stats = importer.stats
+		self.db_set(
+			{
+				"punches_processed": stats["total_processed"],
+				"punches_inserted": stats["inserted"],
+				"punches_skipped_duplicate": stats["skipped_duplicates"],
+				"punches_skipped_employee": stats["skipped_unknown_employee"],
+				"punches_failed": stats["failed"],
+			}
+		)
+
+	def get_import_summary(self, importer) -> str:
+		stats = importer.stats
+		lines = [
+			f"Total Records Processed: {stats['total_processed']:,}",
+			f"Inserted: {stats['inserted']:,}",
+			f"Skipped Duplicates: {stats['skipped_duplicates']:,}",
+			f"Skipped Employee Not Found: {stats['skipped_unknown_employee']:,} punches, "
+			f"{len(importer.unknown_employees):,} Employee IDs",
+			f"Errors: {stats['failed']:,}",
+		]
+		if importer.unknown_employees:
+			listed = sorted(importer.unknown_employees)[:50]
+			more = len(importer.unknown_employees) - len(listed)
+			lines.append(f"Employee IDs not found: {', '.join(listed)}" + (f" and {more:,} more" if more else ""))
+		if importer.error_messages:
+			lines.append("Error details:")
+			lines.extend(importer.error_messages)
+		return "\n".join(lines)
+
 	def run_conversion_process(self):
 		start_time = time.time()
+		importer = None
 		self.db_set("status", "Processing")
 		self.db_set("progress_percent", 0)
 		self.db_set("current_page", 0)
@@ -327,12 +359,6 @@ class DataConverter(Document):
 					skip_duplicates=bool(self.skip_duplicates),
 				)
 
-				grand_processed = 0
-				grand_inserted = 0
-				grand_skipped = 0
-				grand_unknown = 0
-				unknown_employees = set()
-
 				for pdf_idx, pdf_path in enumerate(pdf_list, 1):
 					cb = make_progress_callback(os.path.basename(pdf_path))
 					records_gen = parser.stream_pdf_checkins(pdf_path, progress_callback=cb)
@@ -344,31 +370,20 @@ class DataConverter(Document):
 							total_records_count += 1
 							yield r
 
-					res = importer.bulk_import(sample_and_stream())
-					grand_processed += res["total_processed"]
-					grand_inserted += res["inserted"]
-					grand_skipped += res["skipped_duplicates"]
-					grand_unknown += res["skipped_unknown_employee"]
-					unknown_employees.update(res["unknown_employees"])
+					importer.bulk_import(sample_and_stream())
 
 				elapsed = time.time() - start_time
 				summary = (
 					f"Direct Bulk Import Finished in {elapsed:.2f}s.\n"
-					f"Total Records Processed: {grand_processed:,}\n"
-					f"Inserted: {grand_inserted:,}\n"
-					f"Skipped Duplicates: {grand_skipped:,}\n"
-					f"Skipped Employee Not Found: {grand_unknown:,} punches, {len(unknown_employees):,} Employee IDs\n"
+					f"{self.get_import_summary(importer)}\n"
 					f"Unique Employees: {len(unique_employees):,}"
 				)
-				if unknown_employees:
-					listed = sorted(unknown_employees)[:50]
-					more = len(unknown_employees) - len(listed)
-					summary += f"\nEmployee IDs not found: {', '.join(listed)}" + (f" and {more:,} more" if more else "")
+				self.save_import_results(importer)
 
 				self.db_set("status", "Completed")
 				self.db_set("progress_percent", 100.0)
 				self.db_set("current_page", total_pages_all)
-				self.db_set("total_records", grand_inserted)
+				self.db_set("total_records", importer.stats["inserted"])
 				self.db_set("unique_employees", len(unique_employees))
 				self.db_set("time_taken", round(elapsed, 2))
 				self.db_set("log_summary", summary)
@@ -486,7 +501,11 @@ class DataConverter(Document):
 		except Exception as e:
 			frappe.log_error(title="Data Converter Processing Failed", message=frappe.get_traceback())
 			self.db_set("status", "Failed")
-			self.db_set("log_summary", f"Error: {str(e)}\n\n{frappe.get_traceback()}")
+			progress = ""
+			if importer:
+				self.save_import_results(importer)
+				progress = f"Totals before the import stopped:\n{self.get_import_summary(importer)}\n\n"
+			self.db_set("log_summary", f"Error: {str(e)}\n\n{progress}{frappe.get_traceback()}")
 			frappe.db.commit()
 			raise e
 

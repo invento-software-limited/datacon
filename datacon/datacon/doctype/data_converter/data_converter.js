@@ -71,6 +71,20 @@ function hide_conversion_progress(frm) {
 	}
 }
 
+function show_import_results_headline(frm, intro, color) {
+	const count = (value) => (value || 0).toLocaleString();
+	const { punches_inserted: inserted, punches_skipped_employee: not_found, punches_failed: failed } = frm.doc;
+	const results = __("<b>{0}</b> of {1} punches inserted, <b>{2}</b> skipped as duplicates, <b>{3}</b> skipped because the employee was not found, <b>{4}</b> errors.", [
+		count(inserted),
+		count(frm.doc.punches_processed),
+		count(frm.doc.punches_skipped_duplicate),
+		count(not_found),
+		count(failed)
+	]);
+	const headline_color = color || (!inserted || failed ? "red" : not_found ? "orange" : "green");
+	frm.dashboard.set_headline_alert(`<span>${intro} ${results}</span>`, headline_color);
+}
+
 function render_data_preview(frm) {
 	const wrapper = frm.fields_dict.preview_html && frm.fields_dict.preview_html.$wrapper;
 	if (!wrapper) return;
@@ -340,7 +354,9 @@ frappe.ui.form.on("Data Converter", {
 				frm._max_progress_pct = 100;
 				hide_conversion_progress(frm);
 				frappe.show_alert({
-					message: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
+					message: frm.doc.export_format === "Direct Import to Database"
+						? __("Import finished. See the results on this page.")
+						: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
 					indicator: "green"
 				}, 7);
 				frm.reload_doc();
@@ -411,7 +427,9 @@ frappe.ui.form.on("Data Converter", {
 		} else if (frm.doc.status === "Completed") {
 			hide_conversion_progress(frm);
 
-			frm.dashboard.set_headline_alert(
+			if (frm.doc.punches_processed) {
+				show_import_results_headline(frm, __("Import finished in {0}s.", [frm.doc.time_taken || 0]));
+			} else frm.dashboard.set_headline_alert(
 				`<span>${__("Conversion 100% Completed! Extracted <b>{0}</b> records across <b>{1}</b> distinct employees in {2}s.", [
 					(frm.doc.total_records || 0).toLocaleString(),
 					(frm.doc.unique_employees || 0).toLocaleString(),
@@ -421,10 +439,14 @@ frappe.ui.form.on("Data Converter", {
 			);
 		} else if (frm.doc.status === "Failed") {
 			hide_conversion_progress(frm);
-			frm.dashboard.set_headline_alert(
-				__("Conversion Failed. Check execution summary and logs below."),
-				"red"
-			);
+			if (frm.doc.punches_processed) {
+				show_import_results_headline(frm, __("Import stopped early. Totals so far:"), "red");
+			} else {
+				frm.dashboard.set_headline_alert(
+					__("Conversion Failed. Check execution summary and logs below."),
+					"red"
+				);
+			}
 		}
 
 		// Configure action buttons
