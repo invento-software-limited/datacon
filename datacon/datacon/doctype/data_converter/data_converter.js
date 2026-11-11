@@ -63,6 +63,34 @@ function render_conversion_progress(frm, pct, current_file, current_page, total_
 	}
 }
 
+function hide_conversion_progress(frm) {
+	// frm.dashboard.hide_progress throws if the bar was never shown or is already removed
+	const title = __("Converting Job Cards");
+	if (frm.dashboard._progress_map?.[title]) {
+		frm.dashboard.hide_progress(title);
+	}
+}
+
+function show_import_results_headline(frm, intro, color) {
+	const count = (value) => (value || 0).toLocaleString();
+	const { punches_inserted: inserted, punches_skipped_employee: not_found, punches_failed: failed } = frm.doc;
+	const results = __("<b>{0}</b> of {1} punches inserted, <b>{2}</b> skipped as duplicates, <b>{3}</b> skipped because the employee was not found, <b>{4}</b> errors.", [
+		count(inserted),
+		count(frm.doc.punches_processed),
+		count(frm.doc.punches_skipped_duplicate),
+		count(not_found),
+		count(failed)
+	]);
+	const headline_color = color || (!inserted || failed ? "red" : not_found || frm.doc.files_skipped ? "orange" : "green");
+	frm.dashboard.set_headline_alert(`<span>${intro} ${results}${unreadable_pdfs_note(frm)}</span>`, headline_color);
+}
+
+function unreadable_pdfs_note(frm) {
+	return frm.doc.files_skipped
+		? " " + __("{0} unreadable PDF(s) skipped, see Execution Summary.", [frm.doc.files_skipped])
+		: "";
+}
+
 function render_data_preview(frm) {
 	const wrapper = frm.fields_dict.preview_html && frm.fields_dict.preview_html.$wrapper;
 	if (!wrapper) return;
@@ -218,12 +246,12 @@ function render_preview_dom(frm, res) {
 
 			<!-- Metadata Bar -->
 			<div style="padding: 10px 16px; background: #f8fafc; border-bottom: 1px solid #e2e8f0; font-size: 12px; display: flex; flex-wrap: wrap; gap: 16px; color: #475569;">
-				<div><b>${__("Employee ID")}:</b> <span style="color: #097C52; font-weight: 700;">${frappe.utils.escape_html(meta.employee_id || "N/A")}</span></div>
-				<div><b>${__("Name")}:</b> <span style="font-weight: 600;">${frappe.utils.escape_html(meta.employee_name || "N/A")}</span></div>
-				<div><b>${__("Unit / Dept")}:</b> ${frappe.utils.escape_html(meta.business_unit || "N/A")}</div>
-				<div><b>${__("Jobtitle")}:</b> ${frappe.utils.escape_html(meta.jobtitle || "N/A")}</div>
-				<div><b>${__("Line")}:</b> ${frappe.utils.escape_html(meta.line || "Unassigned")}</div>
-				<div><b>${__("Join Date")}:</b> ${frappe.utils.escape_html(meta.join_date || "N/A")}</div>
+				<div><b>${__("Employee ID")}:</b> <span style="color: #097C52; font-weight: 700;">${frappe.utils.escape_html(meta.employee_id || "")}</span></div>
+				<div><b>${__("Name")}:</b> <span style="font-weight: 600;">${frappe.utils.escape_html(meta.employee_name || "")}</span></div>
+				<div><b>${__("Department")}:</b> ${frappe.utils.escape_html(meta.business_unit || "")}</div>
+				<div><b>${__("Designation")}:</b> ${frappe.utils.escape_html(meta.jobtitle || "")}</div>
+				<div><b>${__("Line")}:</b> ${frappe.utils.escape_html(meta.line || "")}</div>
+				<div><b>${__("Join Date")}:</b> ${frappe.utils.escape_html(meta.join_date || "")}</div>
 			</div>
 
 			<!-- Column Toggle Bar -->
@@ -276,20 +304,22 @@ function render_preview_dom(frm, res) {
 	wrapper.find(".btn-select-all-cols").on("click", () => {
 		(frm.doc.columns || []).forEach(c => { c.include = 1; });
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 
 	wrapper.find(".btn-deselect-all-cols").on("click", () => {
 		(frm.doc.columns || []).forEach(c => { c.include = 0; });
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 
 	wrapper.find(".btn-reset-default-cols").on("click", () => {
 		frm.call("populate_default_columns").then(() => {
-			frm.reload_doc().then(() => {
-				render_data_preview(frm);
-			});
+			frm.refresh_field("columns");
+			frm.dirty();
+			render_data_preview(frm);
 		});
 	});
 
@@ -306,6 +336,7 @@ function render_preview_dom(frm, res) {
 			});
 		}
 		frm.refresh_field("columns");
+		frm.dirty();
 		render_preview_dom(frm, res);
 	});
 }
@@ -330,9 +361,11 @@ frappe.ui.form.on("Data Converter", {
 		frappe.realtime.on("data_converter_completed", (data) => {
 			if (data.docname === frm.doc.name) {
 				frm._max_progress_pct = 100;
-				frm.dashboard.hide_progress(__("Converting Job Cards"));
+				hide_conversion_progress(frm);
 				frappe.show_alert({
-					message: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
+					message: frm.doc.export_format === "Direct Import to Database"
+						? __("Import finished. See the results on this page.")
+						: __("Conversion 100% completed! {0} records extracted.", [(data.total_records || 0).toLocaleString()]),
 					indicator: "green"
 				}, 7);
 				frm.reload_doc();
@@ -401,34 +434,33 @@ frappe.ui.form.on("Data Converter", {
 				}
 			}, 3000);
 		} else if (frm.doc.status === "Completed") {
-			frm.dashboard.hide_progress(__("Converting Job Cards"));
+			hide_conversion_progress(frm);
 
-			let download_btn_html = "";
-			if (frm.doc.primary_output_file) {
-				download_btn_html = ` <a href="${frm.doc.primary_output_file}" target="_blank" class="btn btn-sm btn-primary" style="margin-left: 12px; font-weight: 600;"><i class="fa fa-download"></i> ${__("Download Output File")}</a>`;
-			}
-
-			frm.dashboard.set_headline_alert(
+			if (frm.doc.punches_processed) {
+				show_import_results_headline(frm, __("Import finished in {0}s.", [frm.doc.time_taken || 0]));
+			} else frm.dashboard.set_headline_alert(
 				`<span>${__("Conversion 100% Completed! Extracted <b>{0}</b> records across <b>{1}</b> distinct employees in {2}s.", [
 					(frm.doc.total_records || 0).toLocaleString(),
 					(frm.doc.unique_employees || 0).toLocaleString(),
 					frm.doc.time_taken || 0
-				])}</span>` + download_btn_html,
-				"green"
+				])}${unreadable_pdfs_note(frm)}</span>`,
+				frm.doc.files_skipped ? "orange" : "green"
 			);
 		} else if (frm.doc.status === "Failed") {
-			frm.dashboard.hide_progress(__("Converting Job Cards"));
-			frm.dashboard.set_headline_alert(
-				__("Conversion Failed. Check execution summary and logs below."),
-				"red"
-			);
+			hide_conversion_progress(frm);
+			if (frm.doc.punches_processed) {
+				show_import_results_headline(frm, __("Import stopped early. Totals so far:"), "red");
+			} else {
+				frm.dashboard.set_headline_alert(
+					__("Conversion Failed. Check execution summary and logs below."),
+					"red"
+				);
+			}
 		}
 
 		// Configure action buttons
 		if (frm.doc.status === "Completed" && frm.doc.primary_output_file) {
-			frm.page.set_primary_action(__("Download Output File"), () => {
-				window.open(frm.doc.primary_output_file, "_blank");
-			});
+			frm.page.clear_primary_action();
 
 			frm.add_custom_button(__("Re-run Conversion"), () => {
 				frappe.confirm(__("Re-run conversion for this document?"), () => {
@@ -493,12 +525,6 @@ frappe.ui.form.on("Data Converter", {
 		frm.add_custom_button(__("Upload Local Folder"), () => {
 			trigger_local_folder_picker(frm);
 		}, __("Select Folder"));
-
-		if (frm.doc.primary_output_file) {
-			frm.add_custom_button(__("Download Output File"), () => {
-				window.open(frm.doc.primary_output_file, "_blank");
-			}).addClass("btn-success");
-		}
 
 		// Inject quick action buttons under server_file_path input
 		setup_folder_quick_buttons(frm);
@@ -742,6 +768,7 @@ function upload_folder_files_stream(frm, folder_name, files) {
 
 			let uploaded_count = 0;
 			const total_count = files.length;
+			const failed_files = [];
 
 			function update_progress() {
 				const pct = Math.round((uploaded_count / total_count) * 100);
@@ -762,31 +789,61 @@ function upload_folder_files_stream(frm, folder_name, files) {
 			for (let i = 0; i < files.length; i++) {
 				const file = files[i];
 				try {
-					const base64_content = await read_file_as_base64(file);
-					await frappe.call({
-						method: "datacon.datacon.doctype.data_converter.data_converter.save_uploaded_folder_file",
-						args: {
-							target_folder: target_folder,
-							file_name: file.name,
-							content_base64: base64_content
-						}
-					});
+					await upload_file_in_chunks(target_folder, file);
 					uploaded_count++;
 					update_progress();
 				} catch (err) {
 					console.error("Upload failed for:", file.name, err);
+					failed_files.push(file.webkitRelativePath || file.name);
 				}
 			}
 
 			progress_dialog.hide();
-			frm.set_value("server_file_path", target_folder);
-			frappe.show_alert({
-				message: __("Successfully uploaded {0} PDFs into folder!", [uploaded_count]),
-				indicator: "green"
-			}, 7);
-			render_data_preview(frm);
+
+			if (failed_files.length) {
+				frappe.msgprint({
+					title: __("Some PDFs were not uploaded"),
+					message: __("Uploaded {0} of {1} PDFs. Failed: {2}", [
+						uploaded_count,
+						total_count,
+						failed_files.map(frappe.utils.escape_html).join(", ")
+					]),
+					indicator: "red"
+				});
+			} else {
+				frappe.show_alert({
+					message: __("Successfully uploaded {0} PDFs into folder!", [uploaded_count]),
+					indicator: "green"
+				}, 7);
+			}
+
+			if (uploaded_count) {
+				frm.set_value("server_file_path", target_folder);
+				render_data_preview(frm);
+			}
 		}
 	});
+}
+
+async function upload_file_in_chunks(target_folder, file) {
+	// Frappe rejects large form posts, so each file is sent in pieces well under that limit
+	const chunk_bytes = 5 * 1024 * 1024;
+	const total_chunks = Math.max(1, Math.ceil(file.size / chunk_bytes));
+
+	for (let chunk_index = 0; chunk_index < total_chunks; chunk_index++) {
+		const chunk = file.slice(chunk_index * chunk_bytes, (chunk_index + 1) * chunk_bytes);
+		await frappe.call({
+			method: "datacon.datacon.doctype.data_converter.data_converter.save_uploaded_folder_file",
+			args: {
+				target_folder: target_folder,
+				file_name: file.name,
+				relative_path: file.webkitRelativePath || "",
+				content_base64: (await read_file_as_base64(chunk)) || "",
+				chunk_index: chunk_index,
+				total_chunks: total_chunks
+			}
+		});
+	}
 }
 
 function read_file_as_base64(file) {

@@ -1,10 +1,14 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
+import base64
 import csv
 import os
+import shutil
 import tempfile
 import unittest
+from datetime import datetime
+from unittest.mock import patch
 import openpyxl
 import pymupdf
 import frappe
@@ -13,6 +17,7 @@ from datacon.exporter import CheckinExporter
 from datacon.importer import BulkCheckinImporter
 from datacon.parser import (
 	JobCardParser,
+	find_pdf_files,
 	format_date_system,
 	format_datetime_system,
 	format_time_system,
@@ -144,6 +149,66 @@ class TestDataConParser(IntegrationTestCase):
 		emp2_records = [r for r in records if r["employee"] == "FKCOFF00039"]
 		self.assertEqual(len(emp2_records), 89)
 
+	def test_daily_rows_survive_merged_text_blocks(self):
+		class MergedBlocksPage:
+			"""Reproduces real pages where PyMuPDF returns neighbouring columns as a single text block."""
+
+			def get_text(self, option="text"):
+				if option == "blocks":
+					return [
+						(58.4, 186.1, 95.0, 195.9, "09/04/26\n", 0, 0),
+						(103.0, 186.1, 252.0, 209.3, "09/04/26 06:55:37\n09/04/26 19:59:21\n", 1, 0),
+						(477.2, 186.1, 540.0, 209.3, "04:00\nPresent\n", 2, 0),
+					]
+				if option == "words":
+					return [
+						(25.6, 186.1, 30.0, 195.9, "9", 0, 0, 0),
+						(58.4, 186.1, 95.0, 195.9, "09/04/26", 0, 0, 1),
+						(103.0, 186.1, 137.0, 195.9, "09/04/26", 1, 0, 0),
+						(138.3, 186.1, 172.0, 195.9, "06:55:37", 1, 0, 1),
+						(184.0, 186.1, 218.0, 195.9, "09/04/26", 1, 1, 0),
+						(219.3, 186.1, 252.0, 195.9, "19:59:21", 1, 1, 1),
+						(477.2, 186.1, 500.0, 195.9, "04:00", 2, 0, 0),
+						(506.3, 186.1, 540.0, 195.9, "Present", 2, 1, 0),
+						(30.0, 600.0, 60.0, 610.0, "DAYS", 3, 0, 0),
+					]
+				return "Employee ID : FKC1\nName : TEST\n"
+
+		_, rows = JobCardParser().parse_page_daily_rows(MergedBlocksPage())
+
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(rows[0]["in_time"], "09/04/26 06:55:37")
+		self.assertEqual(rows[0]["out_time"], "09/04/26 19:59:21")
+		self.assertEqual(rows[0]["ot_hr"], "04:00")
+		self.assertEqual(rows[0]["status"], "Present")
+
+	def test_continuation_page_header_and_first_row(self):
+		class ContinuationPage:
+			"""A card's second page: colon-less labels, no column heading, first row at y=171."""
+
+			def get_text(self, option="text"):
+				if option == "words":
+					box = [
+						(99, ["Employee", "ID", "10084", "Name", "Monirul", "Islam"]),
+						(117, ["Business", "Unit", "ADMINISTRATION", "Jobtitle", "PEON"]),
+						(135, ["Line", "Join", "Date", "03-NOV-18"]),
+					]
+					words = [(30.0 + i * 40, y, 60.0 + i * 40, y + 10, t, 0, 0, i) for y, ts in box for i, t in enumerate(ts)]
+					return words + [
+						(25.6, 171.0, 30.0, 181.0, "47", 1, 0, 0),
+						(58.4, 171.0, 95.0, 181.0, "24/04/19", 1, 0, 1),
+						(506.3, 171.0, 540.0, 181.0, "Present", 1, 0, 2),
+					]
+				return "Employee ID\n47\nName\nMonirul Islam\nLine\n03-NOV-18\nJoin Date\n"
+
+		metadata, rows = JobCardParser().parse_page_daily_rows(ContinuationPage())
+
+		self.assertEqual(metadata["employee_id"], "10084")
+		self.assertEqual(metadata["employee_name"], "Monirul Islam")
+		self.assertIsNone(metadata["line"])
+		self.assertEqual(metadata["join_date"], "03-NOV-18")
+		self.assertEqual([r["status"] for r in rows], ["Present"])
+
 	def test_excel_export_and_splitting(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		records = list(parser.stream_pdf_checkins(self.sample_pdf))
@@ -199,6 +264,14 @@ class TestDataConParser(IntegrationTestCase):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		records = list(parser.stream_pdf_checkins(self.sample_pdf))
 
+		patcher = patch.object(
+			BulkCheckinImporter,
+			"get_known_employees",
+			side_effect=lambda ids: {i: "MD SIRAZUL ISLAM" for i in ids},
+		)
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
 		importer = BulkCheckinImporter(
 			chunk_size=1000,
 			user="Administrator",
@@ -225,6 +298,87 @@ class TestDataConParser(IntegrationTestCase):
 		db_count_after = frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"})
 		self.assertEqual(db_count_after, 178)
 
+	def test_bulk_db_import_skips_employees_not_in_system(self):
+		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
+		records = list(parser.stream_pdf_checkins(self.sample_pdf))
+
+		with patch.object(BulkCheckinImporter, "get_known_employees", return_value={}):
+			res = BulkCheckinImporter(chunk_size=1000).bulk_import(records)
+
+		self.assertEqual(res["inserted"], 0)
+		self.assertEqual(res["skipped_unknown_employee"], 178)
+		self.assertEqual(res["unknown_employees"], ["FKCOFF00038", "FKCOFF00039"])
+		self.assertEqual(frappe.db.count("Employee Checkin", {"device_id": "Test-JobCard-Parser"}), 0)
+
+	def test_bulk_db_import_counts_errors_and_keeps_totals(self):
+		importer = BulkCheckinImporter(chunk_size=2, skip_duplicates=False)
+		records = [
+			{"employee": "EMP-OK", "log_type": "IN", "time": "2026-09-01 08:00:00"},
+			{"employee": "EMP-OK", "log_type": "OUT", "time": "2026-09-01 18:00:00"},
+			{"employee": "EMP-BAD-SHIFT", "log_type": "IN", "time": "2026-09-02 08:00:00"},
+			{"employee": "EMP-UNKNOWN", "log_type": "IN", "time": "2026-09-02 08:00:00"},
+			{"employee": "", "log_type": "IN", "time": "2026-09-03 08:00:00"},
+		]
+
+		def shift_values(employee, time):
+			if employee == "EMP-BAD-SHIFT":
+				raise ValueError("no shift")
+			return (None, None, None, None, None, None, 1)
+
+		with (
+			patch.object(importer, "get_known_employees", return_value={"EMP-OK": "A", "EMP-BAD-SHIFT": "B"}),
+			patch.object(importer, "get_shift_values", side_effect=shift_values),
+			patch("frappe.db.bulk_insert", side_effect=Exception("insert failed")),
+			patch("frappe.db.rollback"),
+			patch("frappe.log_error"),
+		):
+			result = importer.bulk_import(records)
+
+		self.assertEqual(result["total_processed"], 5)
+		self.assertEqual(result["inserted"], 0)
+		self.assertEqual(result["skipped_unknown_employee"], 1)
+		self.assertEqual(result["failed"], 4)  # batch of 2 + bad shift + punch without employee
+		self.assertEqual(importer.stats, {k: v for k, v in result.items() if k != "unknown_employees"})
+		self.assertEqual(len(importer.error_messages), 3)
+
+	def test_bulk_db_import_fills_shift_details(self):
+		record = {
+			"employee": "FKCOFF00038",
+			"log_type": "IN",
+			"time": "2026-09-01 07:56:13",
+			"device_id": "Test-JobCard-Parser",
+		}
+		timing = frappe._dict(
+			shift_type=frappe._dict(name="Test Day Shift"),
+			start_datetime=datetime(2026, 9, 1, 8, 0),
+			end_datetime=datetime(2026, 9, 1, 17, 0),
+			actual_start=datetime(2026, 9, 1, 7, 0),
+			actual_end=datetime(2026, 9, 1, 23, 0),
+			overtime_type=None,
+		)
+
+		with (
+			patch.object(BulkCheckinImporter, "get_known_employees", return_value={"FKCOFF00038": "From Employee"}),
+			patch(
+				"hrms.hr.doctype.shift_assignment.shift_assignment.get_actual_start_end_datetime_of_shift",
+				return_value=timing,
+			),
+		):
+			res = BulkCheckinImporter(chunk_size=1000).bulk_import([record])
+
+		self.assertEqual(res["inserted"], 1)
+		row = frappe.db.get_value(
+			"Employee Checkin",
+			{"device_id": "Test-JobCard-Parser"},
+			["employee_name", "shift", "shift_start", "shift_actual_end", "offshift"],
+			as_dict=True,
+		)
+		self.assertEqual(row.employee_name, "From Employee")
+		self.assertEqual(row.shift, "Test Day Shift")
+		self.assertEqual(row.shift_start, timing.start_datetime)
+		self.assertEqual(row.shift_actual_end, timing.actual_end)
+		self.assertEqual(row.offshift, 0)
+
 	def test_job_card_all_columns_export_omits_sl_no(self):
 		parser = JobCardParser(default_device_id="Test-JobCard-Parser")
 		daily_rows = list(parser.stream_pdf_daily_rows(self.sample_pdf))
@@ -248,8 +402,8 @@ class TestDataConParser(IntegrationTestCase):
 		expected_headers = [
 			"Employee ID",
 			"Employee Name",
-			"Business Unit",
-			"Jobtitle",
+			"Department",
+			"Designation",
 			"Line",
 			"Join Date",
 			"Date",
@@ -404,6 +558,7 @@ class TestDataConParser(IntegrationTestCase):
 
 		# Test folder upload preparation and save
 		prep = prepare_folder_upload("test_batch_folder")
+		self.addCleanup(shutil.rmtree, prep["folder_path"], True)
 		self.assertTrue(os.path.exists(prep["folder_path"]))
 
 		saved = save_uploaded_folder_file(
@@ -413,6 +568,112 @@ class TestDataConParser(IntegrationTestCase):
 		)
 		self.assertTrue(os.path.exists(saved["file_path"]))
 		self.assertGreater(saved["size"], 0)
+
+	def test_folder_upload_keeps_subfolders_and_joins_chunks(self):
+		folder = prepare_folder_upload("test_batch_folder")["folder_path"]
+		self.addCleanup(shutil.rmtree, folder, True)
+
+		for year, content in (("2025", b"a"), ("2026", b"b")):
+			save_uploaded_folder_file(
+				folder,
+				"May.pdf",
+				base64.b64encode(content).decode(),
+				relative_path=f"Picked/{year}/May.pdf",
+			)
+
+		save_uploaded_folder_file(
+			folder, "x.pdf", base64.b64encode(b"12").decode(), relative_path="Picked/x.pdf", total_chunks=2
+		)
+		self.assertFalse(os.path.exists(os.path.join(folder, "x.pdf")))
+		save_uploaded_folder_file(
+			folder,
+			"x.pdf",
+			base64.b64encode(b"34").decode(),
+			relative_path="Picked/x.pdf",
+			chunk_index=1,
+			total_chunks=2,
+		)
+
+		with open(os.path.join(folder, "2025", "May.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"a")
+		with open(os.path.join(folder, "2026", "May.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"b")
+		with open(os.path.join(folder, "x.pdf"), "rb") as f:
+			self.assertEqual(f.read(), b"1234")
+
+	def test_folder_upload_stays_inside_upload_folder(self):
+		folder = prepare_folder_upload("test_batch_folder")["folder_path"]
+		self.addCleanup(shutil.rmtree, folder, True)
+
+		with self.assertRaises(frappe.PermissionError):
+			save_uploaded_folder_file(self.temp_dir, "a.pdf", "eA==")
+
+		for relative_path in ("Picked/../../evil.pdf", "Picked/notes.txt"):
+			with self.assertRaises(frappe.ValidationError):
+				save_uploaded_folder_file(folder, "a.pdf", "eA==", relative_path=relative_path)
+
+	def test_uppercase_pdf_extension_is_found(self):
+		shutil.copy(self.sample_pdf, os.path.join(self.temp_dir, "UPPER.PDF"))
+		self.assertEqual(len(find_pdf_files(self.temp_dir)), 2)
+
+	def test_checkin_times_do_not_depend_on_system_date_format(self):
+		for date_format in ("mm-dd-yyyy", "dd.mm.yyyy", "yyyy-mm-dd"):
+			with patch.object(frappe.local, "user_date_format", date_format, create=True):
+				records = list(JobCardParser().stream_pdf_checkins(self.sample_pdf))
+			self.assertEqual(records[0]["time"], "2026-09-01 07:56:13", date_format)
+
+	def run_converter(self, **values):
+		converter = frappe.get_doc({"doctype": "Data Converter", "server_file_path": self.sample_pdf, **values}).insert()
+		self.addCleanup(converter.delete)
+		converter.run_conversion_process()
+		converter.reload()
+		return converter
+
+	def test_outputs_are_private_and_replaced_on_rerun(self):
+		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)")
+		self.assertTrue(converter.output_files[0].file.startswith("/private/files/"))
+
+		converter.run_conversion_process()
+		converter.reload()
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 1)
+		self.assertTrue(os.path.exists(frappe.get_site_path(converter.output_files[0].file.lstrip("/"))))
+
+		converter.export_format = "Direct Import to Database"
+		converter.save()
+		converter.run_conversion_process()
+		converter.reload()
+		self.assertFalse(converter.output_files)
+		self.assertFalse(converter.primary_output_file)
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 0)
+
+	def test_records_count_is_per_split_file(self):
+		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)", batch_size=25)
+		self.assertEqual([f.records_count for f in converter.output_files], [25, 25, 10])
+
+	def test_corrupt_pdf_is_skipped_and_reported(self):
+		with open(os.path.join(self.temp_dir, "bad.pdf"), "wb") as f:
+			f.write(b"not a pdf")
+
+		converter = self.run_converter(
+			server_file_path=self.temp_dir, data_format="As in PDF", export_format="CSV (.csv)"
+		)
+		self.assertEqual(converter.status, "Completed")
+		self.assertEqual(converter.files_skipped, 1)
+		self.assertIn("bad.pdf", converter.log_summary)
+
+	def test_no_export_columns_is_rejected(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"server_file_path": self.sample_pdf,
+			"data_format": "As in PDF",
+			"export_format": "CSV (.csv)",
+		}).insert()
+		self.addCleanup(converter.delete)
+		for column in converter.columns:
+			column.include = 0
+
+		with self.assertRaises(frappe.ValidationError):
+			converter.validate_export_columns()
 
 	def test_download_all_files_zip(self):
 		converter = frappe.get_doc({

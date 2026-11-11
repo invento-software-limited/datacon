@@ -23,6 +23,13 @@
   "column_break_2",
   "batch_size",
   "skip_duplicates",
+  "section_break_import_results",
+  "punches_processed",
+  "punches_inserted",
+  "column_break_import_results",
+  "punches_skipped_duplicate",
+  "punches_skipped_employee",
+  "punches_failed",
   "section_break_files",
   "download_all_zip",
   "output_files",
@@ -39,6 +46,7 @@
   "report_date",
   "unique_employees",
   "time_taken",
+  "files_skipped",
   "primary_output_file",
   "section_break_log",
   "log_summary"
@@ -97,8 +105,7 @@
    "options": "Company"
   },
   {
-   "default": "Farseeing-JobCard",
-   "description": "Location / Device ID saved on each Employee Checkin record",
+   "description": "Optional. Saved as Location / Device ID on every row. Leave blank to keep that column empty.",
    "fieldname": "device_id",
    "fieldtype": "Data",
    "label": "Device ID"
@@ -140,7 +147,7 @@
    "fieldtype": "Column Break"
   },
   {
-   "default": "500000",
+   "default": "1000000",
    "description": "Maximum rows per Excel file (splits automatically if exceeded)",
    "fieldname": "batch_size",
    "fieldtype": "Int",
@@ -148,6 +155,7 @@
   },
   {
    "default": "1",
+   "depends_on": "eval:doc.export_format=='Direct Import to Database'",
    "description": "When importing directly into database, skip existing (employee, time) checkins",
    "fieldname": "skip_duplicates",
    "fieldtype": "Check",
@@ -232,11 +240,57 @@
    "read_only": 1
   },
   {
+   "fieldname": "files_skipped",
+   "fieldtype": "Int",
+   "label": "Unreadable PDFs Skipped",
+   "read_only": 1
+  },
+  {
    "description": "Click to download the primary converted Excel/CSV file",
    "fieldname": "primary_output_file",
    "fieldtype": "Attach",
    "in_list_view": 1,
    "label": "Primary Output File",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_break_import_results",
+   "fieldtype": "Section Break",
+   "label": "Import Results",
+   "depends_on": "eval:doc.export_format=='Direct Import to Database' && doc.punches_processed"
+  },
+  {
+   "fieldname": "punches_processed",
+   "fieldtype": "Int",
+   "label": "Total Punches Processed",
+   "read_only": 1
+  },
+  {
+   "fieldname": "punches_inserted",
+   "fieldtype": "Int",
+   "label": "Inserted",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_import_results",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "punches_skipped_duplicate",
+   "fieldtype": "Int",
+   "label": "Skipped Duplicates",
+   "read_only": 1
+  },
+  {
+   "fieldname": "punches_skipped_employee",
+   "fieldtype": "Int",
+   "label": "Skipped Employee Not Found",
+   "read_only": 1
+  },
+  {
+   "fieldname": "punches_failed",
+   "fieldtype": "Int",
+   "label": "Errors",
    "read_only": 1
   },
   {
@@ -258,10 +312,10 @@
    "read_only": 1
   },
   {
-   "collapsible": 1,
    "fieldname": "section_break_log",
    "fieldtype": "Section Break",
-   "label": "Execution Summary & Log"
+   "label": "Execution Summary & Log",
+   "depends_on": "eval:doc.log_summary"
   },
   {
    "fieldname": "log_summary",
@@ -275,7 +329,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-03 18:27:27.849373",
+ "modified": "2026-11-10 20:30:00.000000",
  "modified_by": "Administrator",
  "module": "DataCon",
  "name": "Data Converter",

@@ -16,8 +16,8 @@ from datacon.parser import (
 JOB_CARD_ALL_HEADERS = [
 	"Employee ID",
 	"Employee Name",
-	"Business Unit",
-	"Jobtitle",
+	"Department",
+	"Designation",
 	"Line",
 	"Join Date",
 	"Date",
@@ -46,8 +46,8 @@ EXTENDED_HEADERS = [
 	"Location / Device ID",
 	"Remarks",
 	"Employee Name",
-	"Business Unit",
-	"Jobtitle",
+	"Department",
+	"Designation",
 	"Status",
 ]
 
@@ -67,6 +67,8 @@ class CheckinExporter:
 		"""
 		self.mode = mode.lower() if mode else "job_card"
 		self.selected_columns = selected_columns
+		# Rows written to each file by the latest export, in the same order as the returned paths
+		self.file_row_counts = []
 
 		if self.selected_columns:
 			self.headers = [col.get("label") or col.get("column_label") or col.get("key") for col in self.selected_columns]
@@ -146,7 +148,7 @@ class CheckinExporter:
 		self,
 		records: Iterable[Dict[str, Any]],
 		output_base_path: str,
-		batch_size: Optional[int] = 500000,
+		batch_size: Optional[int] = 1000000,
 	) -> Tuple[List[str], int]:
 		"""
 		Streams records to Excel file(s).
@@ -168,6 +170,7 @@ class CheckinExporter:
 		if not ext:
 			ext = ".xlsx"
 
+		self.file_row_counts = []
 		created_files = []
 		total_count = 0
 		current_part = 1
@@ -188,6 +191,7 @@ class CheckinExporter:
 				# Save and close current part
 				current_wb.save(current_file_path)
 				created_files.append(current_file_path)
+				self.file_row_counts.append(rows_in_current_file)
 				current_part += 1
 				current_file_path = get_part_path(current_part)
 				current_wb = openpyxl.Workbook(write_only=True)
@@ -208,6 +212,7 @@ class CheckinExporter:
 			else:
 				current_wb.save(current_file_path)
 				created_files.append(current_file_path)
+			self.file_row_counts.append(rows_in_current_file)
 
 		return created_files, total_count
 
@@ -231,6 +236,7 @@ class CheckinExporter:
 		if not ext:
 			ext = ".csv"
 
+		self.file_row_counts = []
 		created_files = []
 		total_count = 0
 		current_part = 1
@@ -250,6 +256,7 @@ class CheckinExporter:
 					writer.writerow(self._format_row(record))
 					total_count += 1
 			created_files.append(target_path)
+			self.file_row_counts.append(total_count)
 			return created_files, total_count
 
 		# Chunked CSV
@@ -264,6 +271,7 @@ class CheckinExporter:
 				if rows_in_current_file >= batch_size:
 					f.close()
 					created_files.append(current_file_path)
+					self.file_row_counts.append(rows_in_current_file)
 					current_part += 1
 					current_file_path = get_part_path(current_part)
 					f = open(current_file_path, "w", newline="", encoding="utf-8")
@@ -284,5 +292,6 @@ class CheckinExporter:
 					os.rename(current_file_path, single_path)
 					current_file_path = single_path
 			created_files.append(current_file_path)
+			self.file_row_counts.append(rows_in_current_file)
 
 		return created_files, total_count

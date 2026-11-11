@@ -1,13 +1,12 @@
 # Copyright (c) 2026, Invento Software Limited and contributors
 # For license information, please see license.txt
 
-import glob
 import os
 import sys
 import time
 import click
 from datacon.exporter import CheckinExporter
-from datacon.parser import JobCardParser
+from datacon.parser import JobCardParser, find_pdf_files
 
 
 def get_pdf_files(input_path: str) -> list[str]:
@@ -19,11 +18,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 			click.secho(f"Error: '{input_path}' is not a PDF file.", fg="red")
 			return []
 	elif os.path.isdir(input_path):
-		pdfs = sorted(glob.glob(os.path.join(input_path, "**", "*.pdf"), recursive=True))
-		if not pdfs:
-			# Also check top-level
-			pdfs = sorted(glob.glob(os.path.join(input_path, "*.pdf")))
-		return pdfs
+		return find_pdf_files(input_path)
 	else:
 		click.secho(f"Error: Path '{input_path}' does not exist.", fg="red")
 		return []
@@ -40,7 +35,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 	default="xlsx",
 	help="Output format: xlsx, csv, or both (default: xlsx)",
 )
-@click.option("--batch-size", "-b", type=int, default=500000, help="Max rows per file (default: 500,000)")
+@click.option("--batch-size", "-b", type=int, default=1000000, help="Max rows per file (default: 1,000,000)")
 @click.option(
 	"--mode",
 	"-m",
@@ -48,7 +43,7 @@ def get_pdf_files(input_path: str) -> list[str]:
 	default="full",
 	help="full (all Job Card columns except SL NO, default), standard (Frappe Data Import), or extended (checkin + metadata)",
 )
-@click.option("--device-id", "-d", default="Farseeing-JobCard", help="Location / Device ID string")
+@click.option("--device-id", "-d", default="", help="Location / Device ID string (blank by default)")
 def datacon_convert(input_path, out, file_format, batch_size, mode, device_id):
 	"""
 	Convert Farseeing / Shangu Group Job Card PDF(s) to Frappe-importable Excel / CSV.
@@ -162,7 +157,7 @@ from frappe.commands import get_site, pass_context
 	default=True,
 	help="Skip duplicate (employee, time) checkins (default: True)",
 )
-@click.option("--device-id", "-d", default="Farseeing-JobCard", help="Location / Device ID string")
+@click.option("--device-id", "-d", default="", help="Location / Device ID string (blank by default)")
 @pass_context
 def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, device_id):
 	"""
@@ -205,6 +200,8 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	grand_total_processed = 0
 	grand_total_inserted = 0
 	grand_total_skipped = 0
+	grand_total_unknown = 0
+	grand_total_failed = 0
 
 	for idx, pdf_path in enumerate(pdf_files, 1):
 		pdf_name = os.path.basename(pdf_path)
@@ -227,6 +224,8 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 		grand_total_processed += res["total_processed"]
 		grand_total_inserted += res["inserted"]
 		grand_total_skipped += res["skipped_duplicates"]
+		grand_total_unknown += res["skipped_unknown_employee"]
+		grand_total_failed += res["failed"]
 
 		click.secho(
 			f"     -> Processed: {res['total_processed']:,} | Inserted: {res['inserted']:,} | Skipped Dups: {res['skipped_duplicates']:,}",
@@ -239,6 +238,8 @@ def datacon_import_checkins(context, input_path, chunk_size, skip_duplicates, de
 	click.secho(f"  Total Processed : {grand_total_processed:,}", fg="green")
 	click.secho(f"  Total Inserted  : {grand_total_inserted:,}", fg="green")
 	click.secho(f"  Total Skipped   : {grand_total_skipped:,}", fg="yellow")
+	click.secho(f"  Employee Not Found : {grand_total_unknown:,} punches skipped", fg="yellow")
+	click.secho(f"  Errors          : {grand_total_failed:,}", fg="red" if grand_total_failed else "green")
 	click.secho(f"=======================================================\n", fg="cyan")
 
 
