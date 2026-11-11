@@ -22,6 +22,7 @@
   "mode",
   "column_break_2",
   "batch_size",
+  "file_name_prefix",
   "skip_duplicates",
   "section_break_import_results",
   "punches_processed",
@@ -49,6 +50,7 @@
   "files_skipped",
   "primary_output_file",
   "section_break_log",
+  "column_break_ioxc",
   "log_summary"
  ],
  "fields": [
@@ -65,7 +67,8 @@
    "fieldname": "title",
    "fieldtype": "Data",
    "in_list_view": 1,
-   "label": "Title"
+   "label": "Title",
+   "no_copy": 1
   },
   {
    "default": "Draft",
@@ -92,7 +95,8 @@
    "description": "Or provide an absolute server path (recommended for huge 3,000-5,000 page files or directories)",
    "fieldname": "server_file_path",
    "fieldtype": "Small Text",
-   "label": "Or Server File / Folder Path"
+   "label": "Or Server File / Folder Path",
+   "no_copy": 1
   },
   {
    "fieldname": "column_break_1",
@@ -116,7 +120,7 @@
    "label": "Conversion Settings"
   },
   {
-   "default": "As in PDF",
+   "default": "Employee Checkin",
    "description": "Choose between full Job Card daily details or standardized Employee Checkin punch logs",
    "fieldname": "data_format",
    "fieldtype": "Select",
@@ -154,6 +158,12 @@
    "label": "Max Rows Per File"
   },
   {
+   "description": "Added to the start of every generated file name and of the ZIP download, e.g. FKC_Nov26",
+   "fieldname": "file_name_prefix",
+   "fieldtype": "Data",
+   "label": "File Name Prefix"
+  },
+  {
    "default": "1",
    "depends_on": "eval:doc.export_format=='Direct Import to Database'",
    "description": "When importing directly into database, skip existing (employee, time) checkins",
@@ -188,7 +198,8 @@
    "collapsible": 1,
    "fieldname": "section_break_results",
    "fieldtype": "Section Break",
-   "label": "Processing Results & Progress"
+   "label": "Processing Results & Progress",
+   "no_copy": 1
   },
   {
    "fieldname": "progress_percent",
@@ -254,10 +265,10 @@
    "read_only": 1
   },
   {
+   "depends_on": "eval:doc.export_format=='Direct Import to Database' && doc.punches_processed",
    "fieldname": "section_break_import_results",
    "fieldtype": "Section Break",
-   "label": "Import Results",
-   "depends_on": "eval:doc.export_format=='Direct Import to Database' && doc.punches_processed"
+   "label": "Import Results"
   },
   {
    "fieldname": "punches_processed",
@@ -302,20 +313,22 @@
    "depends_on": "eval:doc.status == 'Completed' && (doc.output_files || []).length > 0",
    "fieldname": "download_all_zip",
    "fieldtype": "Button",
-   "label": "Download All Files as ZIP"
+   "label": "Download All Files as ZIP",
+   "no_copy": 1
   },
   {
    "fieldname": "output_files",
    "fieldtype": "Table",
    "label": "Generated Output Files",
+   "no_copy": 1,
    "options": "Data Converter File",
    "read_only": 1
   },
   {
+   "depends_on": "eval:doc.log_summary",
    "fieldname": "section_break_log",
    "fieldtype": "Section Break",
-   "label": "Execution Summary & Log",
-   "depends_on": "eval:doc.log_summary"
+   "label": "Execution Summary & Log"
   },
   {
    "fieldname": "log_summary",
@@ -326,10 +339,15 @@
   {
    "fieldname": "column_break_ufzz",
    "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "column_break_ioxc",
+   "fieldtype": "Column Break",
+   "no_copy": 1
   }
  ],
  "links": [],
- "modified": "2026-11-10 20:30:00.000000",
+ "modified": "2026-11-11 16:43:22.957921",
  "modified_by": "Administrator",
  "module": "DataCon",
  "name": "Data Converter",

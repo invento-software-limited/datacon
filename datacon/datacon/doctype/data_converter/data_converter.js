@@ -136,7 +136,7 @@ function render_preview_dom(frm, res) {
 	const meta = res.metadata || {};
 	const all_cols = res.all_columns || [];
 	const rows = res.rows || [];
-	const fmt = res.data_format || "As in PDF";
+	const fmt = res.data_format || "Employee Checkin";
 
 	// Synchronize child table if empty
 	if (!frm.doc.columns || frm.doc.columns.length === 0) {
@@ -488,7 +488,7 @@ frappe.ui.form.on("Data Converter", {
 				frappe.confirm(
 					__("Start conversion for <b>{0}</b> with format <b>{1}</b>?", [
 						frm.doc.title || frm.doc.name,
-						frm.doc.data_format || "As in PDF"
+						frm.doc.data_format || "Employee Checkin"
 					]),
 					() => {
 						frm._max_progress_pct = 0;

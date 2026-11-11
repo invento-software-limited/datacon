@@ -52,6 +52,59 @@ EXTENDED_HEADERS = [
 ]
 
 
+# Rows read before column widths are set. Write-only sheets need the widths before the first
+# row is written, so later rows do not change them.
+WIDTH_SAMPLE_ROWS = 1000
+MIN_COLUMN_WIDTH = 8
+MAX_COLUMN_WIDTH = 60
+
+
+class AutoWidthSheet:
+	"""A write-only worksheet whose columns are as wide as their data.
+
+	The first WIDTH_SAMPLE_ROWS rows are held back, each column is sized to its longest value
+	among them (header included), then they and every later row are streamed as usual.
+	`close()` must be called before the workbook is saved.
+	"""
+
+	def __init__(self, worksheet):
+		self.ws = worksheet
+		self.pending = []
+		self.flushed = False
+
+	def append(self, row):
+		if self.flushed:
+			self.ws.append(row)
+			return
+		self.pending.append(list(row))
+		if len(self.pending) >= WIDTH_SAMPLE_ROWS:
+			self.flush()
+
+	def flush(self):
+		if self.flushed:
+			return
+		from openpyxl.utils import get_column_letter
+
+		widths = {}
+		for row in self.pending:
+			for idx, value in enumerate(row, 1):
+				text = "" if value is None else str(value)
+				longest = max((len(line) for line in text.splitlines()), default=0)
+				widths[idx] = max(widths.get(idx, 0), longest)
+		for idx, width in widths.items():
+			self.ws.column_dimensions[get_column_letter(idx)].width = min(
+				max(width + 2, MIN_COLUMN_WIDTH), MAX_COLUMN_WIDTH
+			)
+
+		for row in self.pending:
+			self.ws.append(row)
+		self.pending = []
+		self.flushed = True
+
+	def close(self):
+		self.flush()
+
+
 class CheckinExporter:
 	"""
 	Streaming exporter for Job Card attendance and Employee Checkins to Excel (.xlsx) and CSV (.csv).
@@ -181,7 +234,7 @@ class CheckinExporter:
 			return f"{root}_part{part_num}{ext}"
 
 		current_wb = openpyxl.Workbook(write_only=True)
-		current_ws = current_wb.create_sheet(title=self.sheet_title)
+		current_ws = AutoWidthSheet(current_wb.create_sheet(title=self.sheet_title))
 		current_ws.append(self.headers)
 		current_file_path = get_part_path(current_part)
 		rows_in_current_file = 0
@@ -189,13 +242,14 @@ class CheckinExporter:
 		for record in records:
 			if rows_in_current_file >= batch_size:
 				# Save and close current part
+				current_ws.close()
 				current_wb.save(current_file_path)
 				created_files.append(current_file_path)
 				self.file_row_counts.append(rows_in_current_file)
 				current_part += 1
 				current_file_path = get_part_path(current_part)
 				current_wb = openpyxl.Workbook(write_only=True)
-				current_ws = current_wb.create_sheet(title=self.sheet_title)
+				current_ws = AutoWidthSheet(current_wb.create_sheet(title=self.sheet_title))
 				current_ws.append(self.headers)
 				rows_in_current_file = 0
 
@@ -205,6 +259,7 @@ class CheckinExporter:
 
 		# Save final part if records were written
 		if rows_in_current_file > 0 or total_count == 0:
+			current_ws.close()
 			if current_part == 1:
 				final_path = get_part_path(1, is_single=True)
 				current_wb.save(final_path)
@@ -330,12 +385,13 @@ class NotImportedPunchWriter:
 
 	def _start_part(self):
 		self._wb = openpyxl.Workbook(write_only=True)
-		self._ws = self._wb.create_sheet(title="Not Imported")
+		self._ws = AutoWidthSheet(self._wb.create_sheet(title="Not Imported"))
 		self._ws.append(NOT_IMPORTED_HEADERS)
 		self.file_row_counts.append(0)
 
 	def _save_part(self):
 		path = f"{self.root}_part{len(self.file_row_counts)}{self.ext}"
+		self._ws.close()
 		self._wb.save(path)
 		self.file_paths.append(path)
 		self._wb = self._ws = None
@@ -389,7 +445,7 @@ def write_missing_employees_file(output_path: str, unknown_employee_details: Dic
 	Returns the number of employees written.
 	"""
 	wb = openpyxl.Workbook(write_only=True)
-	ws = wb.create_sheet(title="Missing Employees")
+	ws = AutoWidthSheet(wb.create_sheet(title="Missing Employees"))
 	ws.append(MISSING_EMPLOYEE_HEADERS)
 	for d in sorted(unknown_employee_details.values(), key=lambda d: d["employee"]):
 		ws.append([
@@ -403,6 +459,7 @@ def write_missing_employees_file(output_path: str, unknown_employee_details: Dic
 			format_datetime_system(d["first_punch"]),
 			format_datetime_system(d["last_punch"]),
 		])
+	ws.close()
 	wb.save(output_path)
 	return len(unknown_employee_details)
 
@@ -414,9 +471,10 @@ def write_missing_master_file(output_path: str, doctype: str, rows: List[Dict[st
 	Returns the number of values written.
 	"""
 	wb = openpyxl.Workbook(write_only=True)
-	ws = wb.create_sheet(title=f"Missing {doctype}s"[:31])
+	ws = AutoWidthSheet(wb.create_sheet(title=f"Missing {doctype}s"[:31]))
 	ws.append([doctype, "Employees Using It"])
 	for row in rows:
 		ws.append([row["value"], len(row["employees"])])
+	ws.close()
 	wb.save(output_path)
 	return len(rows)

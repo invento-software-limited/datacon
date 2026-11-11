@@ -13,7 +13,12 @@ import openpyxl
 import pymupdf
 import frappe
 from frappe.tests import IntegrationTestCase
-from datacon.exporter import CheckinExporter, NotImportedPunchWriter, write_missing_master_file
+from datacon.exporter import (
+	CheckinExporter,
+	NotImportedPunchWriter,
+	write_missing_employees_file,
+	write_missing_master_file,
+)
 from datacon.importer import BulkCheckinImporter
 from datacon.parser import (
 	JobCardParser,
@@ -27,6 +32,7 @@ from datacon.parser import (
 from datacon.datacon.doctype.data_converter.data_converter import (
 	browse_server_directory,
 	download_output_files_zip,
+	get_free_name,
 	prepare_folder_upload,
 	save_uploaded_folder_file,
 )
@@ -803,6 +809,185 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(converter.primary_output_file, converter.output_files[0].file)
 		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 2)
 
+	def test_file_name_prefix_is_added_to_every_output_and_the_zip(self):
+		converter = self.run_converter(
+			title="Prefix Test",
+			data_format="As in PDF",
+			export_format="CSV (.csv)",
+			batch_size=25,
+			file_name_prefix=" FKC Nov/26 ",
+		)
+		self.assertEqual(len(converter.output_files), 3)
+		for f in converter.output_files:
+			self.assertTrue(f.file_name.startswith("FKC_Nov_26_"), f.file_name)
+			self.assertIn("FKC_Nov_26_", f.file)
+
+		download_output_files_zip(converter.name)
+		# A single PDF: the ZIP is named after its converted file, whose parts are at the top
+		self.assertEqual(frappe.response["filename"], "FKC_Nov_26_sample_job_card.zip")
+		import io
+		import zipfile
+
+		names = zipfile.ZipFile(io.BytesIO(frappe.response["filecontent"])).namelist()
+		self.assertTrue(all(n.startswith("FKC_Nov_26_") for n in names), names)
+
+		converter.export_format = "Direct Import to Database"
+		converter.batch_size = 1000000
+		converter.save()
+		with (
+			patch(f"{CONVERTER_MODULE}.reload_datacon_modules"),
+			patch("datacon.importer.BulkCheckinImporter.get_known_employees", return_value={}),
+			patch("datacon.importer.BulkCheckinImporter.get_missing_masters", return_value={}),
+		):
+			converter.run_conversion_process()
+		converter.reload()
+		self.assertEqual(
+			[f.file_name.split("_")[3:5] for f in converter.output_files],
+			[["failed", "punches"], ["missing", "employees"]],
+		)
+
+	def test_no_file_name_prefix_keeps_names_unchanged(self):
+		converter = self.run_converter(title="No Prefix", data_format="As in PDF", export_format="CSV (.csv)")
+		# The plain name, or "-1"... when files of earlier test runs are still on disk
+		self.assertRegex(converter.output_files[0].file_name, r"^sample_job_card(-\d+)?\.csv$")
+		download_output_files_zip(converter.name)
+		self.assertEqual(frappe.response["filename"], "sample_job_card.zip")
+
+	def test_data_format_defaults_to_employee_checkin(self):
+		converter = frappe.get_doc({"doctype": "Data Converter", "server_file_path": self.sample_pdf}).insert()
+		self.addCleanup(converter.delete)
+		self.assertEqual(converter.data_format, "Employee Checkin")
+		self.assertEqual(converter.columns[0].column_key, "employee")
+
+	def test_every_generated_excel_sizes_columns_to_their_data(self):
+		def widths(path):
+			ws = openpyxl.load_workbook(path).active
+			header = [c.value for c in ws[1]]
+			return {h: ws.column_dimensions[openpyxl.utils.get_column_letter(i)].width for i, h in enumerate(header, 1)}
+
+		long_name = "MD ABDUL KARIM CHOWDHURY BHUIYAN"
+		records = [
+			{"employee": "FKCCU10289", "employee_name": long_name, "log_type": "IN", "time": "2026-09-01 08:00:00"}
+		]
+
+		exporter = CheckinExporter(mode="extended")
+		files, _ = exporter.export_to_excel(iter(records * 3), os.path.join(self.temp_dir, "split.xlsx"), batch_size=2)
+		self.assertEqual(len(files), 2)
+		for f in files:  # every part, including the last
+			w = widths(f)
+			self.assertEqual(w["Employee Name"], len(long_name) + 2)
+			self.assertEqual(w["Log Type"], len("Log Type") + 2)  # header longer than "IN"
+
+		writer = NotImportedPunchWriter(os.path.join(self.temp_dir, "failed.xlsx"))
+		writer.add(records[0], "Employee Not Found")
+		self.assertEqual(widths(writer.close()[0])["Employee Name (PDF)"], len(long_name) + 2)
+
+		path = os.path.join(self.temp_dir, "employees.xlsx")
+		write_missing_employees_file(path, {"E": {
+			"employee": "E", "employee_name": long_name, "department": "", "designation": "", "line": "",
+			"join_date": "", "punches": 1, "first_punch": "2026-09-01 08:00:00", "last_punch": "2026-09-01 08:00:00",
+		}})
+		self.assertEqual(widths(path)["Employee Name (PDF)"], len(long_name) + 2)
+
+		path = os.path.join(self.temp_dir, "departments.xlsx")
+		write_missing_master_file(path, "Department", [{"value": "X" * 200, "employees": ["E"]}])
+		self.assertEqual(widths(path)["Department"], 60)  # capped
+
+	def test_free_name_keeps_the_name_or_counts_up(self):
+		self.assertEqual(get_free_name(self.temp_dir, "report.xlsx"), "report.xlsx")
+		open(os.path.join(self.temp_dir, "report.xlsx"), "w").close()
+		self.assertEqual(get_free_name(self.temp_dir, "report.xlsx"), "report-1.xlsx")
+		open(os.path.join(self.temp_dir, "report-1.xlsx"), "w").close()
+		self.assertEqual(get_free_name(self.temp_dir, "report.xlsx"), "report-2.xlsx")
+		self.assertEqual(get_free_name(self.temp_dir, "report.xlsx", is_taken=lambda n: n == "report-2.xlsx"), "report-3.xlsx")
+		os.makedirs(os.path.join(self.temp_dir, "May"))
+		self.assertEqual(get_free_name(self.temp_dir, "May"), "May-1")
+
+	def test_output_names_have_no_random_suffix_and_rerun_keeps_them(self):
+		files_dir = frappe.get_site_path("private", "files")
+		expected = get_free_name(files_dir, "checkin_sample_job_card.csv")
+		first = self.run_converter(title="Naming A", data_format="Employee Checkin", export_format="CSV (.csv)")
+		self.assertEqual(first.output_files[0].file_name, expected)
+		self.assertEqual(first.output_files[0].file, f"/private/files/{expected}")
+
+		# Same name from another document, with the same content: this one counts up
+		expected = get_free_name(files_dir, "checkin_sample_job_card.csv")
+		second = self.run_converter(title="Naming B", data_format="Employee Checkin", export_format="CSV (.csv)")
+		self.assertEqual(second.output_files[0].file_name, expected)
+		self.assertEqual(second.output_files[0].file, f"/private/files/{expected}")
+		self.assertRegex(expected, r"^checkin_sample_job_card-\d+\.csv$")
+
+		# A re-run replaces its own file, so it keeps its name
+		second.run_conversion_process()
+		second.reload()
+		self.assertEqual(second.output_files[0].file_name, expected)
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": second.name}), 1)
+
+	def test_folder_upload_name_counts_up_instead_of_timestamp(self):
+		first = prepare_folder_upload("Naming Batch")["folder_path"]
+		self.addCleanup(shutil.rmtree, first, True)
+		second = prepare_folder_upload("Naming Batch")["folder_path"]
+		self.addCleanup(shutil.rmtree, second, True)
+		self.assertEqual(os.path.basename(first), "Naming Batch")
+		self.assertEqual(os.path.basename(second), "Naming Batch-1")
+
+	def test_zip_keeps_the_subfolders_of_the_chosen_folder(self):
+		folder = os.path.join(self.temp_dir, "Picked")
+		for sub in ("Unit A", "Unit A/Line 2", "Unit B"):
+			os.makedirs(os.path.join(folder, sub), exist_ok=True)
+		shutil.copy(self.sample_pdf, os.path.join(folder, "Unit A", "May.pdf"))
+		shutil.copy(self.sample_pdf, os.path.join(folder, "Unit A", "Line 2", "May.pdf"))
+		shutil.copy(self.sample_pdf, os.path.join(folder, "Unit B", "May.pdf"))
+		shutil.copy(self.sample_pdf, os.path.join(folder, "Top.pdf"))
+
+		converter = self.run_converter(
+			title="Zip Folders", server_file_path=folder, data_format="Employee Checkin", export_format="CSV (.csv)"
+		)
+		self.assertEqual(
+			[f.relative_path for f in converter.output_files],
+			[
+				"checkin_Top.csv",
+				"Unit A/Line 2/checkin_May.csv",
+				"Unit A/checkin_May.csv",
+				"Unit B/checkin_May.csv",
+			],
+		)
+		# Same PDF name in three folders: each gets its own attachment; the ZIP keeps them apart by folder
+		self.assertEqual(len({f.file for f in converter.output_files}), 4)
+
+		download_output_files_zip(converter.name)
+		import io
+		import zipfile
+
+		names = zipfile.ZipFile(io.BytesIO(frappe.response["filecontent"])).namelist()
+		# A folder: the ZIP and its main folder are named after the chosen folder
+		self.assertEqual(frappe.response["filename"], "Picked.zip")
+		self.assertEqual(names, [f"Picked/{f.relative_path}" for f in converter.output_files])
+
+	def test_uploaded_folder_keeps_its_name_in_title_and_zip(self):
+		first = prepare_folder_upload("Attendance Record")["folder_path"]
+		self.addCleanup(shutil.rmtree, first, True)
+		second = prepare_folder_upload("Attendance Record")["folder_path"]
+		self.addCleanup(shutil.rmtree, second, True)
+		self.assertEqual(os.path.basename(second), "Attendance Record-1")
+		os.makedirs(os.path.join(second, "2021"))
+		shutil.copy(self.sample_pdf, os.path.join(second, "2021", "MAY-21.pdf"))
+
+		converter = self.run_converter(
+			server_file_path=second,
+			data_format="Employee Checkin",
+			export_format="CSV (.csv)",
+			file_name_prefix="Corporate",
+		)
+		self.assertEqual(converter.title, "Attendance Record")
+		download_output_files_zip(converter.name)
+		self.assertEqual(frappe.response["filename"], "Corporate_Attendance Record.zip")
+		import io
+		import zipfile
+
+		names = zipfile.ZipFile(io.BytesIO(frappe.response["filecontent"])).namelist()
+		self.assertEqual(names, ["Corporate_Attendance Record/2021/Corporate_checkin_MAY-21.csv"])
+
 	def test_records_count_is_per_split_file(self):
 		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)", batch_size=25)
 		self.assertEqual([f.records_count for f in converter.output_files], [25, 25, 10])
@@ -854,7 +1039,7 @@ class TestDataConParser(IntegrationTestCase):
 
 			self.assertEqual(frappe.response.get("type"), "download")
 			self.assertTrue(frappe.response.get("filename").endswith(".zip"))
-			self.assertIn("Test_Zip_Download_Flow", frappe.response.get("filename"))
+			self.assertEqual(frappe.response.get("filename"), "sample_job_card.zip")
 			self.assertGreater(len(frappe.response.get("filecontent", b"")), 0)
 
 			import io

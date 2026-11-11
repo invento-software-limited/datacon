@@ -11,9 +11,9 @@ import time
 import pymupdf
 import frappe
 from frappe import _
+from frappe.core.doctype.file.utils import get_content_hash
 from frappe.model.document import Document
 from frappe.utils import now_datetime
-from frappe.utils.file_manager import save_file
 
 
 def reload_datacon_modules():
@@ -62,6 +62,35 @@ DEFAULT_CHECKIN_COLUMNS = [
 ]
 
 
+# Hidden file in an uploaded folder holding the name the folder had on the user's computer. The
+# server folder can be "<name>-1" when that name was taken, but downloads use the original name.
+UPLOAD_NAME_MARKER = ".datacon_folder_name"
+
+
+def get_folder_display_name(folder_path: str) -> str:
+	"""The name of a folder as the user knows it: the uploaded name if recorded, else its own."""
+	marker = os.path.join(folder_path, UPLOAD_NAME_MARKER)
+	if os.path.isfile(marker):
+		with open(marker, encoding="utf-8") as f:
+			name = f.read().strip()
+		if name:
+			return name
+	return os.path.basename(os.path.normpath(folder_path))
+
+
+def get_free_name(directory: str, name: str, is_taken=None) -> str:
+	"""`name` if nothing in `directory` has it, else "name-1", "name-2" ... (before the extension).
+
+	`is_taken` can mark more names as used, such as file records whose file is not on disk.
+	"""
+	base, ext = os.path.splitext(name)
+	candidate, counter = name, 0
+	while os.path.exists(os.path.join(directory, candidate)) or (is_taken and is_taken(candidate)):
+		counter += 1
+		candidate = f"{base}-{counter}{ext}"
+	return candidate
+
+
 def is_within(path: str, root: str) -> bool:
 	path, root = os.path.realpath(path), os.path.realpath(root)
 	return path == root or path.startswith(root + os.sep)
@@ -94,12 +123,17 @@ class DataConverter(Document):
 			if self.pdf_file:
 				self.title = os.path.splitext(os.path.basename(self.pdf_file))[0]
 			elif self.server_file_path:
-				self.title = os.path.basename(self.server_file_path.rstrip("/\\"))
+				path = self.server_file_path.strip()
+				self.title = (
+					get_folder_display_name(path)
+					if os.path.isdir(path)
+					else os.path.basename(path.rstrip("/\\"))
+				)
 			else:
 				self.title = f"Data Conversion {now_datetime().strftime('%Y-%m-%d %H:%M')}"
 
 		if not self.data_format:
-			self.data_format = "As in PDF"
+			self.data_format = "Employee Checkin"
 
 		# Keep mode synchronized for backwards compatibility
 		if self.data_format == "As in PDF":
@@ -115,7 +149,7 @@ class DataConverter(Document):
 	def populate_default_columns(self):
 		"""Populates child table with default columns matching the chosen data_format."""
 		self.set("columns", [])
-		defs = DEFAULT_PDF_COLUMNS if (self.data_format or "As in PDF") == "As in PDF" else DEFAULT_CHECKIN_COLUMNS
+		defs = DEFAULT_PDF_COLUMNS if (self.data_format or "Employee Checkin") == "As in PDF" else DEFAULT_CHECKIN_COLUMNS
 		for col in defs:
 			self.append("columns", {
 				"column_key": col["column_key"],
@@ -146,7 +180,7 @@ class DataConverter(Document):
 		import datacon.parser
 
 		parser = datacon.parser.JobCardParser(default_device_id=self.device_id or "")
-		data_fmt = self.data_format or "As in PDF"
+		data_fmt = self.data_format or "Employee Checkin"
 
 		try:
 			doc = pymupdf.open(target_pdf)
@@ -275,8 +309,22 @@ class DataConverter(Document):
 		return frappe.get_all("File", filters=filters, pluck="name")
 
 	def remove_output_files(self, file_records: list[str]):
+		"""Deletes the File records and their files on disk, unless another record uses that file.
+
+		Frappe keeps a file on disk while another record has the same content, so an output that
+		matches another document's output would stay behind and its name would stay taken.
+		"""
 		for file_record in file_records:
+			file_url = frappe.db.get_value("File", file_record, "file_url")
 			frappe.delete_doc("File", file_record, force=True, ignore_permissions=True)
+			if (
+				file_url
+				and file_url.startswith("/private/files/")
+				and not frappe.db.exists("File", {"file_url": file_url})
+			):
+				disk_path = frappe.get_site_path("private", "files", os.path.basename(file_url))
+				if os.path.isfile(disk_path):
+					os.remove(disk_path)
 
 	def save_import_results(self, importer):
 		stats = importer.stats
@@ -309,29 +357,116 @@ class DataConverter(Document):
 			lines.extend(importer.error_messages)
 		return "\n".join(lines)
 
-	def attach_output_file(self, file_path: str, records_count: int, is_primary: bool = False) -> dict:
+	def get_output_stem(self, pdf_path: str) -> str:
+		"""The name a PDF's converted file is given, before the prefix and any "_partN"."""
+		pdf_basename = os.path.splitext(os.path.basename(pdf_path))[0]
+		clean_basename = re.sub(r"^jobcard[_\-\s]*", "", pdf_basename, flags=re.IGNORECASE).strip("_")
+		clean_basename = clean_basename or "converted"
+		if (self.data_format or "Employee Checkin") == "As in PDF":
+			return clean_basename
+		return f"checkin_{clean_basename}"
+
+	def get_download_name(self) -> tuple[str, bool]:
+		"""The ZIP download's name without ".zip", and whether its files go in a main folder.
+
+		A folder of PDFs is named after the folder (the name it was uploaded with) and its files
+		go in a main folder of that name. A single PDF is named after its converted file, whose
+		parts are then at the top of the ZIP.
+		"""
+		try:
+			input_path = self.get_resolved_input_path()
+		except Exception:
+			input_path = None
+
+		if input_path and os.path.isdir(input_path):
+			name = re.sub(r'[\\/:*?"<>|]', "_", get_folder_display_name(input_path)).strip(" ._")
+			return self.prefix_file_name(name or "output_files"), True
+
+		if input_path or self.pdf_file:
+			pdf_name = os.path.basename(input_path or self.pdf_file)
+			if self.pdf_file and not self.server_file_path:
+				# The uploaded name, without the suffix Frappe adds when a file name is taken
+				pdf_name = frappe.db.get_value("File", {"file_url": self.pdf_file}, "file_name") or pdf_name
+			return self.prefix_file_name(self.get_output_stem(pdf_name)), False
+
+		clean_title = re.sub(r"^jobcard[_\-\s]*", "", self.title or self.name, flags=re.IGNORECASE).strip("_")
+		clean_title = re.sub(r"[^a-zA-Z0-9_\-]", "_", clean_title).strip("_") or "output_files"
+		return self.prefix_file_name(f"{clean_title}_files"), False
+
+	def get_file_name_prefix(self) -> str:
+		"""The File Name Prefix, made safe for a file name. Empty when none is set."""
+		return re.sub(r"[^a-zA-Z0-9_\-]", "_", (self.file_name_prefix or "").strip()).strip("_")
+
+	def prefix_file_name(self, file_name: str) -> str:
+		"""Puts the File Name Prefix in front of a generated file or ZIP name."""
+		prefix = self.get_file_name_prefix()
+		return f"{prefix}_{file_name}" if prefix else file_name
+
+	def attach_output_file(
+		self, file_path: str, records_count: int, is_primary: bool = False, folder: str = ""
+	) -> dict:
 		"""Saves a generated file as a private attachment and returns its Output Files row.
+
+		The file keeps its own name, or gets "-1", "-2" ... when that name is taken (see
+		get_free_name). It is written to the private files folder here, not through Frappe's
+		save_file, which would add a random suffix or reuse another file with the same content.
 
 		The primary file is attached to the Primary Output File field, so saving the document does
 		not make Frappe attach a second copy of it.
+
+		`folder` is the subfolder of the source PDF inside the chosen folder. The ZIP download puts
+		the file there, under the name it was generated with.
 		"""
+		files_dir = frappe.get_site_path("private", "files")
+		file_name = get_free_name(
+			files_dir,
+			os.path.basename(file_path),
+			is_taken=lambda name: frappe.db.exists("File", {"file_url": f"/private/files/{name}"}),
+		)
+		disk_path = os.path.join(files_dir, file_name)
+		shutil.copyfile(file_path, disk_path)
+		frappe.db.after_rollback.add(lambda: os.path.exists(disk_path) and os.remove(disk_path))
+
 		fsize = os.path.getsize(file_path)
-		fsize_str = f"{fsize / 1024:.1f} KB" if fsize < 1024 * 1024 else f"{fsize / (1024 * 1024):.2f} MB"
 		with open(file_path, "rb") as fh:
-			saved_file = save_file(
-				fname=os.path.basename(file_path),
-				content=fh.read(),
-				dt="Data Converter",
-				dn=self.name,
-				is_private=1,
-				df="primary_output_file" if is_primary else None,
-			)
+			content_hash = get_content_hash(fh.read())
+		saved_file = frappe.get_doc({
+			"doctype": "File",
+			"file_name": file_name,
+			"file_url": f"/private/files/{file_name}",
+			"file_size": fsize,
+			"content_hash": content_hash,
+			"is_private": 1,
+			"attached_to_doctype": "Data Converter",
+			"attached_to_name": self.name,
+			"attached_to_field": "primary_output_file" if is_primary else None,
+		})
+		# The file is already on disk under its name: without this flag Frappe would point the
+		# record at another file with the same content, under that file's name
+		saved_file.flags.copy_from_existing_file = True
+		saved_file.insert(ignore_permissions=True)
+
+		fsize_str = f"{fsize / 1024:.1f} KB" if fsize < 1024 * 1024 else f"{fsize / (1024 * 1024):.2f} MB"
 		return {
-			"file_name": os.path.basename(file_path),
+			"file_name": file_name,
+			"relative_path": "/".join(p for p in (folder, os.path.basename(file_path)) if p),
 			"file": saved_file.file_url,
 			"records_count": records_count,
 			"file_size": fsize_str,
 		}
+
+	def attach_output_files(self, generated: list[tuple], previous_outputs: list[str]) -> list[dict]:
+		"""Replaces the outputs of the earlier run with the files just generated.
+
+		The earlier outputs are removed first, so a re-run gets the same file names back instead of
+		"-1" ones. This runs only after every file is generated, so a failed run keeps them.
+		Each entry is (path, records) or (path, records, folder).
+		"""
+		self.remove_output_files(previous_outputs)
+		return [
+			self.attach_output_file(entry[0], entry[1], is_primary=idx == 0, folder=entry[2] if len(entry) > 2 else "")
+			for idx, entry in enumerate(generated)
+		]
 
 	def run_conversion_process(self):
 		start_time = time.time()
@@ -387,7 +522,7 @@ class DataConverter(Document):
 			from datacon.importer import BulkCheckinImporter
 
 			parser = JobCardParser(default_device_id=self.device_id or "")
-			fmt = self.data_format or "As in PDF"
+			fmt = self.data_format or "Employee Checkin"
 
 			# Determine included columns
 			active_columns = []
@@ -457,7 +592,10 @@ class DataConverter(Document):
 				output_temp_dir = tempfile.mkdtemp(prefix="datacon_")
 				clean_title = re.sub(r"[^a-zA-Z0-9_\-]", "_", self.title or self.name).strip("_") or "import"
 				not_imported_writer = NotImportedPunchWriter(
-					os.path.join(output_temp_dir, f"failed_punches_{clean_title}_{frappe.generate_hash(length=5)}.xlsx"),
+					os.path.join(
+						output_temp_dir,
+						self.prefix_file_name(f"failed_punches_{clean_title}.xlsx"),
+					),
 					batch_size=self.batch_size or 1000000,
 				)
 				importer = BulkCheckinImporter(
@@ -481,11 +619,7 @@ class DataConverter(Document):
 					importer.bulk_import(sample_and_stream())
 
 				not_imported_paths = not_imported_writer.close()
-				for fp, file_rows in zip(not_imported_paths, not_imported_writer.file_row_counts):
-					created_output_files.append(
-						self.attach_output_file(fp, file_rows, is_primary=not created_output_files)
-					)
-				primary_url = created_output_files[0]["file"] if created_output_files else None
+				generated = list(zip(not_imported_paths, not_imported_writer.file_row_counts))
 				not_imported_note = (
 					f"\nFailed Punches File: {not_imported_writer.total_rows:,} rows in Output Files"
 					if not_imported_writer.total_rows
@@ -502,15 +636,20 @@ class DataConverter(Document):
 						file_key = doctype.lower().replace(" ", "_")
 						missing_path = os.path.join(
 							output_temp_dir,
-							f"missing_{file_key}s_{clean_title}_{frappe.generate_hash(length=5)}.xlsx",
+							self.prefix_file_name(
+								f"missing_{file_key}s_{clean_title}.xlsx"
+							),
 						)
 						if rows is None:
 							count = write_missing_employees_file(missing_path, importer.unknown_employee_details)
 						else:
 							count = write_missing_master_file(missing_path, doctype, rows)
-						created_output_files.append(self.attach_output_file(missing_path, count))
+						generated.append((missing_path, count))
 						missing_counts.append(f"{count:,} {doctype}s")
 					not_imported_note += "\nMissing Data Files (in Output Files): " + ", ".join(missing_counts)
+
+				created_output_files = self.attach_output_files(generated, previous_outputs)
+				primary_url = created_output_files[0]["file"] if created_output_files else None
 
 				elapsed = time.time() - start_time
 				summary = (
@@ -534,7 +673,6 @@ class DataConverter(Document):
 				for cof in created_output_files:
 					self.append("output_files", cof)
 				self.save()
-				self.remove_output_files(previous_outputs)
 				frappe.db.commit()
 
 			else:
@@ -543,17 +681,15 @@ class DataConverter(Document):
 
 				# Clear existing child table
 				self.set("output_files", [])
+				generated = []
 
 				for pdf_idx, pdf_path in enumerate(pdf_list, 1):
-					pdf_basename = os.path.splitext(os.path.basename(pdf_path))[0]
-					clean_basename = re.sub(r"^jobcard[_\-\s]*", "", pdf_basename, flags=re.IGNORECASE).strip("_")
-					clean_basename = clean_basename or "converted"
-
-					if exporter_mode == "job_card":
-						file_stem = f"{clean_basename}_{frappe.generate_hash(length=5)}"
-					else:
-						file_stem = f"checkin_{clean_basename}_{frappe.generate_hash(length=5)}"
-					out_base = os.path.join(temp_dir, file_stem)
+					file_stem = self.get_output_stem(pdf_path)
+					# A folder per PDF, so two PDFs with the same name in different subfolders do not
+					# overwrite each other here. Their attachments are told apart by "-1".
+					pdf_out_dir = os.path.join(temp_dir, str(pdf_idx))
+					os.makedirs(pdf_out_dir)
+					out_base = os.path.join(pdf_out_dir, self.prefix_file_name(file_stem))
 					cb = make_progress_callback(os.path.basename(pdf_path))
 
 					if exporter_mode == "job_card":
@@ -588,10 +724,14 @@ class DataConverter(Document):
 							batch_size=self.batch_size or 1000000,
 						)
 
-					for fp, file_rows in zip(file_paths, exporter.file_row_counts):
-						created_output_files.append(
-							self.attach_output_file(fp, file_rows, is_primary=not created_output_files)
-						)
+					# The PDF's subfolder in the chosen folder, so the ZIP keeps the same folder tree
+					pdf_folder = ""
+					if os.path.isdir(input_path):
+						pdf_folder = os.path.relpath(os.path.dirname(pdf_path), input_path).replace(os.sep, "/")
+						pdf_folder = "" if pdf_folder == "." else pdf_folder
+					generated.extend((fp, rows, pdf_folder) for fp, rows in zip(file_paths, exporter.file_row_counts))
+
+				created_output_files = self.attach_output_files(generated, previous_outputs)
 
 				# Populate child table
 				for cof in created_output_files:
@@ -620,7 +760,6 @@ class DataConverter(Document):
 				self.db_set("primary_output_file", primary_url)
 				self.db_set("log_summary", summary)
 				self.save()
-				self.remove_output_files(previous_outputs)
 				frappe.db.commit()
 
 			# Publish completion event
@@ -710,9 +849,18 @@ def prepare_folder_upload(folder_name: str = ""):
 	"""Creates a dedicated target directory on the server for receiving folder PDF uploads."""
 	check_converter_access()
 	clean_name = "".join(c for c in (folder_name or "uploaded_folder") if c.isalnum() or c in ("-", "_", " ")).strip()
-	ts = int(time.time())
-	folder_path = os.path.join(get_folder_upload_root(), f"{clean_name}_{ts}")
-	os.makedirs(folder_path, exist_ok=True)
+	root = get_folder_upload_root()
+	os.makedirs(root, exist_ok=True)
+	# Taken names are skipped; makedirs fails if another upload took the name in the meantime
+	while True:
+		folder_path = os.path.join(root, get_free_name(root, clean_name or "uploaded_folder"))
+		try:
+			os.makedirs(folder_path)
+			break
+		except FileExistsError:
+			continue
+	with open(os.path.join(folder_path, UPLOAD_NAME_MARKER), "w", encoding="utf-8") as f:
+		f.write(clean_name or "uploaded_folder")
 	return {"folder_path": folder_path}
 
 
@@ -787,11 +935,17 @@ def generate_output_files_zip_response(doc: "DataConverter"):
 	zip_buffer = io.BytesIO()
 	files_added = 0
 
+	download_name, in_main_folder = doc.get_download_name()
+
 	with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
 		used_names = set()
 		for out_file in doc.output_files:
 			file_url = out_file.file
 			file_name = out_file.file_name or os.path.basename(file_url or "")
+			# Files from a folder of PDFs go into the same subfolders as their PDFs
+			relative_path = (out_file.get("relative_path") or "").strip("/")
+			if relative_path and ".." not in relative_path.split("/"):
+				file_name = relative_path
 			if not file_url:
 				continue
 
@@ -814,11 +968,17 @@ def generate_output_files_zip_response(doc: "DataConverter"):
 					disk_path = direct_p
 
 			if disk_path and os.path.exists(disk_path):
-				arc_name = re.sub(r"^jobcard[_\-\s]*", "", file_name, flags=re.IGNORECASE).strip("_") or file_name
+				# Files are named with their prefix already, so a prefix starting with "jobcard" is kept
+				arc_dir, arc_name = os.path.split(file_name)
+				if not doc.get_file_name_prefix():
+					arc_name = re.sub(r"^jobcard[_\-\s]*", "", arc_name, flags=re.IGNORECASE).strip("_") or arc_name
+				arc_name = f"{arc_dir}/{arc_name}" if arc_dir else arc_name
+				if in_main_folder:
+					arc_name = f"{download_name}/{arc_name}"
 				counter = 1
 				base, ext = os.path.splitext(arc_name)
 				while arc_name in used_names:
-					arc_name = f"{base}_{counter}{ext}"
+					arc_name = f"{base}-{counter}{ext}"
 					counter += 1
 				used_names.add(arc_name)
 
@@ -829,9 +989,7 @@ def generate_output_files_zip_response(doc: "DataConverter"):
 		frappe.throw(_("None of the output files could be located on the server."))
 
 	zip_buffer.seek(0)
-	clean_title = re.sub(r"^jobcard[_\-\s]*", "", doc.title or doc.name, flags=re.IGNORECASE).strip("_")
-	clean_title = re.sub(r"[^a-zA-Z0-9_\-]", "_", clean_title).strip("_") or "output_files"
-	zip_filename = f"{clean_title}_files.zip"
+	zip_filename = f"{download_name}.zip"
 
 	frappe.response["type"] = "download"
 	frappe.response["filename"] = zip_filename
