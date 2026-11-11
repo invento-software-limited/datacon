@@ -13,7 +13,7 @@ import openpyxl
 import pymupdf
 import frappe
 from frappe.tests import IntegrationTestCase
-from datacon.exporter import CheckinExporter
+from datacon.exporter import CheckinExporter, NotImportedPunchWriter, write_missing_master_file
 from datacon.importer import BulkCheckinImporter
 from datacon.parser import (
 	JobCardParser,
@@ -30,6 +30,9 @@ from datacon.datacon.doctype.data_converter.data_converter import (
 	prepare_folder_upload,
 	save_uploaded_folder_file,
 )
+
+
+CONVERTER_MODULE = "datacon.datacon.doctype.data_converter.data_converter"
 
 
 def create_sample_job_card_pdf(file_path: str, pages_count: int = 1):
@@ -341,6 +344,151 @@ class TestDataConParser(IntegrationTestCase):
 		self.assertEqual(importer.stats, {k: v for k, v in result.items() if k != "unknown_employees"})
 		self.assertEqual(len(importer.error_messages), 3)
 
+	def test_bulk_db_import_reports_every_punch_not_inserted(self):
+		writer = NotImportedPunchWriter(os.path.join(self.temp_dir, "not_imported.xlsx"))
+		importer = BulkCheckinImporter(chunk_size=10, on_not_imported=writer.add)
+		records = [
+			{"employee": "EMP-OK", "employee_name": "A", "log_type": "IN", "time": "2026-09-01 08:00:00"},
+			{"employee": "EMP-OK", "employee_name": "A", "log_type": "OUT", "time": "2026-09-01 08:00:00"},
+			{"employee": "EMP-UNKNOWN", "employee_name": "From PDF", "log_type": "IN", "time": "2026-09-02 08:00:00"},
+			{"employee": "", "log_type": "IN", "time": "2026-09-03 08:00:00"},
+		]
+
+		with (
+			patch.object(importer, "get_known_employees", return_value={"EMP-OK": "A"}),
+			patch.object(importer, "get_existing_checkins", return_value=set()),
+			patch.object(importer, "get_shift_values", return_value=(None, None, None, None, None, None, 1)),
+			patch("frappe.db.bulk_insert"),
+			patch("frappe.db.commit"),
+		):
+			result = importer.bulk_import(records)
+
+		self.assertEqual(result["inserted"], 1)
+		files = writer.close()
+		self.assertEqual(files, [os.path.join(self.temp_dir, "not_imported.xlsx")])
+		rows = list(openpyxl.load_workbook(files[0]).active.iter_rows(values_only=True))
+		self.assertEqual(rows[0][0], "Employee ID")
+		self.assertEqual(
+			[(r[0], r[1], r[2], r[6]) for r in rows[1:]],
+			[
+				("EMP-UNKNOWN", "From PDF", "IN", "Employee Not Found"),
+				(None, None, "IN", "Missing Employee ID or Time"),
+			],
+		)
+		self.assertEqual(rows[1][3], format_datetime_system("2026-09-02 08:00:00"))
+
+	def test_bulk_db_import_reports_failed_batch_rows(self):
+		reported = []
+		importer = BulkCheckinImporter(chunk_size=10, skip_duplicates=False, on_not_imported=lambda r, why: reported.append((r["employee"], why)))
+		records = [{"employee": "EMP-OK", "log_type": "IN", "time": "2026-09-01 08:00:00"}]
+
+		with (
+			patch.object(importer, "get_known_employees", return_value={"EMP-OK": "A"}),
+			patch.object(importer, "get_shift_values", return_value=(None, None, None, None, None, None, 1)),
+			patch("frappe.db.bulk_insert", side_effect=Exception("insert failed")),
+			patch("frappe.db.rollback"),
+			patch("frappe.log_error"),
+		):
+			importer.bulk_import(records)
+
+		self.assertEqual(reported, [("EMP-OK", "Error: batch insert failed: insert failed")])
+
+	def test_not_imported_writer_splits_and_writes_nothing_when_empty(self):
+		empty = NotImportedPunchWriter(os.path.join(self.temp_dir, "none.xlsx"))
+		self.assertEqual(empty.close(), [])
+
+		writer = NotImportedPunchWriter(os.path.join(self.temp_dir, "split.xlsx"), batch_size=2)
+		for i in range(5):
+			writer.add({"employee": f"E{i}", "time": "2026-09-01 08:00:00"}, "Employee Not Found")
+		files = writer.close()
+		self.assertEqual([os.path.basename(f) for f in files], ["split_part1.xlsx", "split_part2.xlsx", "split_part3.xlsx"])
+		self.assertEqual(writer.file_row_counts, [2, 2, 1])
+
+	def test_direct_import_attaches_not_imported_file(self):
+		converter = frappe.get_doc({
+			"doctype": "Data Converter",
+			"title": "Test Direct Import Not Imported",
+			"server_file_path": self.sample_pdf,
+			"data_format": "Employee Checkin",
+			"export_format": "Direct Import to Database",
+			"device_id": "Test-JobCard-Parser",
+		}).insert()
+
+		try:
+			missing_masters = {
+				"Department": [{"value": "ACCOUNTS", "employees": ["FKCOFF00038", "FKCOFF00039"]}],
+				"Designation": [],
+			}
+			# The converter reloads datacon modules, which would replace the patched class
+			with (
+				patch(f"{CONVERTER_MODULE}.reload_datacon_modules"),
+				patch("datacon.importer.BulkCheckinImporter.get_known_employees", return_value={}),
+				patch("datacon.importer.BulkCheckinImporter.get_missing_masters", return_value=missing_masters),
+			):
+				converter.run_conversion_process()
+			converter.reload()
+
+			self.assertEqual(converter.status, "Completed")
+			self.assertEqual(converter.punches_skipped_employee, 178)
+			# Failed punches, missing employees, missing departments. No designation is missing.
+			self.assertEqual(len(converter.output_files), 3)
+			self.assertEqual(converter.output_files[0].records_count, 178)
+			self.assertTrue(converter.output_files[0].file_name.startswith("failed_punches_"))
+			self.assertEqual(converter.primary_output_file, converter.output_files[0].file)
+			self.assertIn("Failed Punches File: 178 rows", converter.log_summary)
+
+			self.assertIn(
+				"Missing Data Files (in Output Files): 2 Employees, 1 Departments", converter.log_summary
+			)
+			employee_file, department_file = converter.output_files[1], converter.output_files[2]
+			self.assertTrue(employee_file.file_name.startswith("missing_employees_"))
+			self.assertEqual(employee_file.records_count, 2)
+			wb = openpyxl.load_workbook(frappe.get_site_path(employee_file.file.lstrip("/")))
+			employees = list(wb.active.iter_rows(values_only=True))
+			self.assertEqual(
+				[r[:5] + r[6:7] for r in employees[1:]],
+				[
+					("FKCOFF00038", "MD SIRAZUL ISLAM", "ACCOUNTS", "OFFICER", "Line-01", 89),
+					("FKCOFF00039", "MD SIRAZUL ISLAM", "ACCOUNTS", "OFFICER", "Line-01", 89),
+				],
+			)
+
+			self.assertTrue(department_file.file_name.startswith("missing_departments_"))
+			wb = openpyxl.load_workbook(frappe.get_site_path(department_file.file.lstrip("/")))
+			self.assertEqual(
+				list(wb.active.iter_rows(values_only=True)),
+				[("Department", "Employees Using It"), ("ACCOUNTS", 2)],
+			)
+		finally:
+			converter.delete()
+			frappe.db.commit()
+
+	def test_missing_masters_lists_only_values_not_on_site(self):
+		importer = BulkCheckinImporter()
+		for emp, dept, desig in [
+			("EMP-A", "All Departments", "DATACON-TEST-DESIG-X"),
+			("EMP-B", "DATACON-TEST-DEPT-X", "DATACON-TEST-DESIG-X"),
+			("EMP-C", "DATACON-TEST-DEPT-X", ""),
+		]:
+			importer.note_unknown_employee(
+				{"employee": emp, "time": "2026-09-01 08:00:00", "business_unit": dept, "jobtitle": desig}
+			)
+		importer.note_unknown_employee({"employee": "EMP-A", "time": "2026-09-02 08:00:00"})
+
+		self.assertEqual(importer.unknown_employee_details["EMP-A"]["punches"], 2)
+		self.assertEqual(importer.unknown_employee_details["EMP-A"]["last_punch"], "2026-09-02 08:00:00")
+
+		missing = importer.get_missing_masters()
+		self.assertEqual(missing["Department"], [{"value": "DATACON-TEST-DEPT-X", "employees": ["EMP-B", "EMP-C"]}])
+		self.assertEqual(missing["Designation"], [{"value": "DATACON-TEST-DESIG-X", "employees": ["EMP-A", "EMP-B"]}])
+
+		path = os.path.join(self.temp_dir, "missing_departments.xlsx")
+		self.assertEqual(write_missing_master_file(path, "Department", missing["Department"]), 1)
+		self.assertEqual(
+			list(openpyxl.load_workbook(path).active.iter_rows(values_only=True)),
+			[("Department", "Employees Using It"), ("DATACON-TEST-DEPT-X", 2)],
+		)
+
 	def test_bulk_db_import_fills_shift_details(self):
 		record = {
 			"employee": "FKCOFF00038",
@@ -640,11 +788,20 @@ class TestDataConParser(IntegrationTestCase):
 
 		converter.export_format = "Direct Import to Database"
 		converter.save()
-		converter.run_conversion_process()
+		# The sample employees are not on the site, so the CSV is replaced by the failed punches
+		# and missing employees files
+		with (
+			patch(f"{CONVERTER_MODULE}.reload_datacon_modules"),
+			patch("datacon.importer.BulkCheckinImporter.get_known_employees", return_value={}),
+			patch("datacon.importer.BulkCheckinImporter.get_missing_masters", return_value={}),
+		):
+			converter.run_conversion_process()
 		converter.reload()
-		self.assertFalse(converter.output_files)
-		self.assertFalse(converter.primary_output_file)
-		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 0)
+		self.assertEqual(
+			[f.file_name.split("_")[1] for f in converter.output_files], ["punches", "employees"]
+		)
+		self.assertEqual(converter.primary_output_file, converter.output_files[0].file)
+		self.assertEqual(frappe.db.count("File", {"attached_to_name": converter.name}), 2)
 
 	def test_records_count_is_per_split_file(self):
 		converter = self.run_converter(data_format="As in PDF", export_format="CSV (.csv)", batch_size=25)

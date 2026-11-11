@@ -309,6 +309,30 @@ class DataConverter(Document):
 			lines.extend(importer.error_messages)
 		return "\n".join(lines)
 
+	def attach_output_file(self, file_path: str, records_count: int, is_primary: bool = False) -> dict:
+		"""Saves a generated file as a private attachment and returns its Output Files row.
+
+		The primary file is attached to the Primary Output File field, so saving the document does
+		not make Frappe attach a second copy of it.
+		"""
+		fsize = os.path.getsize(file_path)
+		fsize_str = f"{fsize / 1024:.1f} KB" if fsize < 1024 * 1024 else f"{fsize / (1024 * 1024):.2f} MB"
+		with open(file_path, "rb") as fh:
+			saved_file = save_file(
+				fname=os.path.basename(file_path),
+				content=fh.read(),
+				dt="Data Converter",
+				dn=self.name,
+				is_private=1,
+				df="primary_output_file" if is_primary else None,
+			)
+		return {
+			"file_name": os.path.basename(file_path),
+			"file": saved_file.file_url,
+			"records_count": records_count,
+			"file_size": fsize_str,
+		}
+
 	def run_conversion_process(self):
 		start_time = time.time()
 		importer = None
@@ -424,10 +448,23 @@ class DataConverter(Document):
 			primary_url = None
 
 			if self.export_format == "Direct Import to Database":
+				from datacon.exporter import (
+					NotImportedPunchWriter,
+					write_missing_employees_file,
+					write_missing_master_file,
+				)
+
+				output_temp_dir = tempfile.mkdtemp(prefix="datacon_")
+				clean_title = re.sub(r"[^a-zA-Z0-9_\-]", "_", self.title or self.name).strip("_") or "import"
+				not_imported_writer = NotImportedPunchWriter(
+					os.path.join(output_temp_dir, f"failed_punches_{clean_title}_{frappe.generate_hash(length=5)}.xlsx"),
+					batch_size=self.batch_size or 1000000,
+				)
 				importer = BulkCheckinImporter(
 					chunk_size=5000,
 					user=frappe.session.user or "Administrator",
 					skip_duplicates=bool(self.skip_duplicates),
+					on_not_imported=not_imported_writer.add,
 				)
 
 				for pdf_idx, pdf_path in enumerate(pdf_list, 1):
@@ -443,11 +480,44 @@ class DataConverter(Document):
 
 					importer.bulk_import(sample_and_stream())
 
+				not_imported_paths = not_imported_writer.close()
+				for fp, file_rows in zip(not_imported_paths, not_imported_writer.file_row_counts):
+					created_output_files.append(
+						self.attach_output_file(fp, file_rows, is_primary=not created_output_files)
+					)
+				primary_url = created_output_files[0]["file"] if created_output_files else None
+				not_imported_note = (
+					f"\nFailed Punches File: {not_imported_writer.total_rows:,} rows in Output Files"
+					if not_imported_writer.total_rows
+					else ""
+				)
+
+				if importer.unknown_employee_details:
+					# One file per kind of data not found: employees, then each master they need
+					missing_files = [("Employee", None)] + [
+						(doctype, rows) for doctype, rows in importer.get_missing_masters().items() if rows
+					]
+					missing_counts = []
+					for doctype, rows in missing_files:
+						file_key = doctype.lower().replace(" ", "_")
+						missing_path = os.path.join(
+							output_temp_dir,
+							f"missing_{file_key}s_{clean_title}_{frappe.generate_hash(length=5)}.xlsx",
+						)
+						if rows is None:
+							count = write_missing_employees_file(missing_path, importer.unknown_employee_details)
+						else:
+							count = write_missing_master_file(missing_path, doctype, rows)
+						created_output_files.append(self.attach_output_file(missing_path, count))
+						missing_counts.append(f"{count:,} {doctype}s")
+					not_imported_note += "\nMissing Data Files (in Output Files): " + ", ".join(missing_counts)
+
 				elapsed = time.time() - start_time
 				summary = (
 					f"Direct Bulk Import Finished in {elapsed:.2f}s.\n"
 					f"{self.get_import_summary(importer)}\n"
 					f"Unique Employees: {len(unique_employees):,}"
+					f"{not_imported_note}"
 					f"{unreadable_note}"
 				)
 				self.save_import_results(importer)
@@ -459,8 +529,10 @@ class DataConverter(Document):
 				self.db_set("unique_employees", len(unique_employees))
 				self.db_set("time_taken", round(elapsed, 2))
 				self.db_set("log_summary", summary)
-				self.db_set("primary_output_file", None)
+				self.db_set("primary_output_file", primary_url)
 				self.set("output_files", [])
+				for cof in created_output_files:
+					self.append("output_files", cof)
 				self.save()
 				self.remove_output_files(previous_outputs)
 				frappe.db.commit()
@@ -517,28 +589,9 @@ class DataConverter(Document):
 						)
 
 					for fp, file_rows in zip(file_paths, exporter.file_row_counts):
-						fsize = os.path.getsize(fp)
-						fsize_str = (
-							f"{fsize / 1024:.1f} KB"
-							if fsize < 1024 * 1024
-							else f"{fsize / (1024 * 1024):.2f} MB"
+						created_output_files.append(
+							self.attach_output_file(fp, file_rows, is_primary=not created_output_files)
 						)
-
-						with open(fp, "rb") as fh:
-							saved_file = save_file(
-								fname=os.path.basename(fp),
-								content=fh.read(),
-								dt="Data Converter",
-								dn=self.name,
-								is_private=1,
-							)
-
-						created_output_files.append({
-							"file_name": os.path.basename(fp),
-							"file": saved_file.file_url,
-							"records_count": file_rows,
-							"file_size": fsize_str,
-						})
 
 				# Populate child table
 				for cof in created_output_files:

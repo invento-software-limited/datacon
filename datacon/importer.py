@@ -24,8 +24,12 @@ class BulkCheckinImporter:
 		chunk_size: int = 5000,
 		user: str = "Administrator",
 		skip_duplicates: bool = True,
+		on_not_imported: Optional[Callable[[Dict[str, Any], str], None]] = None,
 	):
 		self.chunk_size = chunk_size
+		# Called with (punch, reason) for every punch that failed. Duplicates are already in the
+		# database, so they are not reported.
+		self.on_not_imported = on_not_imported
 		self.user = user
 		self.skip_duplicates = skip_duplicates
 		# Running totals across every bulk_import call, so a failed job can still report its progress
@@ -37,6 +41,8 @@ class BulkCheckinImporter:
 			"failed": 0,
 		}
 		self.unknown_employees = set()
+		# PDF details of each employee not found: name, department, designation, line, punches...
+		self.unknown_employee_details = {}
 		self.error_messages = []
 
 	def record_failure(self, count: int, message: str):
@@ -44,6 +50,66 @@ class BulkCheckinImporter:
 		self.stats["failed"] += count
 		if len(self.error_messages) < MAX_ERROR_MESSAGES:
 			self.error_messages.append(message)
+
+	def report_not_imported(self, record: Dict[str, Any], reason: str):
+		if self.on_not_imported:
+			self.on_not_imported(record, reason)
+
+	def note_unknown_employee(self, record: Dict[str, Any]):
+		"""Keeps the PDF details of an employee not found, and the range of their punches."""
+		details = self.unknown_employee_details.get(record["employee"])
+		if details is None:
+			details = self.unknown_employee_details[record["employee"]] = {
+				"employee": record["employee"],
+				"employee_name": record.get("employee_name") or "",
+				"department": record.get("business_unit") or "",
+				"designation": record.get("jobtitle") or "",
+				"line": record.get("line") or "",
+				"join_date": record.get("join_date") or "",
+				"punches": 0,
+				"first_punch": record["time"],
+				"last_punch": record["time"],
+			}
+		details["punches"] += 1
+		details["first_punch"] = min(details["first_punch"], record["time"])
+		details["last_punch"] = max(details["last_punch"], record["time"])
+
+	def get_missing_masters(self) -> Dict[str, List[Dict[str, Any]]]:
+		"""Departments, designations and production lines named in the PDF for the employees not
+		found that do not exist on the site either, with the employees that use each one.
+
+		Those are what has to be created before the missing employees can be added.
+		"""
+		details = list(self.unknown_employee_details.values())
+		checks = [
+			("Department", "department", ["name", "department_name"]),
+			("Designation", "designation", ["name"]),
+		]
+		if frappe.db.exists("DocType", "Production Line"):
+			checks.append(("Production Line", "line", ["name", "line_name", "alias"]))
+
+		missing = {}
+		for doctype, key, match_fields in checks:
+			used_by = {}
+			for d in details:
+				if d[key]:
+					used_by.setdefault(d[key], []).append(d["employee"])
+			if not used_by:
+				missing[doctype] = []
+				continue
+
+			values = list(used_by)
+			found = set()
+			for field in match_fields:
+				for v in frappe.get_all(doctype, filters={field: ["in", values]}, pluck=field):
+					found.add((v or "").strip().lower())
+
+			missing[doctype] = [
+				{"value": value, "employees": sorted(emps)}
+				for value, emps in sorted(used_by.items())
+				if value.strip().lower() not in found
+			]
+		return missing
 
 	def get_existing_checkins(
 		self,
@@ -179,17 +245,21 @@ class BulkCheckinImporter:
 			known_employees = self.get_known_employees(b.get("employee") for b in norm_batch if b.get("employee"))
 
 			rows_to_insert = []
+			records_to_insert = []
 			for rec in norm_batch:
 				emp = rec.get("employee")
 				t = rec.get("time")
 				if not emp or not t:
 					self.record_failure(1, f"Punch without employee or time: {emp or '(no employee)'} {t or '(no time)'}")
+					self.report_not_imported(rec, "Missing Employee ID or Time")
 					continue
 
 				if emp not in known_employees:
 					self.stats["skipped_unknown_employee"] += 1
 					unknown_employees.add(emp)
 					self.unknown_employees.add(emp)
+					self.note_unknown_employee(rec)
+					self.report_not_imported(rec, "Employee Not Found")
 					continue
 
 				if self.skip_duplicates and (emp, t) in existing_pairs:
@@ -200,9 +270,11 @@ class BulkCheckinImporter:
 					shift_values = self.get_shift_values(emp, t)
 				except Exception as e:
 					self.record_failure(1, f"{emp} {t}: {e}")
+					self.report_not_imported(rec, f"Error: {e}")
 					continue
 
 				existing_pairs.add((emp, t))
+				records_to_insert.append(rec)
 
 				# Generate unique name
 				docname = frappe.generate_hash(length=10)
@@ -232,6 +304,8 @@ class BulkCheckinImporter:
 					frappe.db.rollback()
 					self.record_failure(len(rows_to_insert), f"Batch of {len(rows_to_insert):,} punches failed: {e}")
 					frappe.log_error(title="Data Converter Import Batch Failed", message=frappe.get_traceback())
+					for failed_rec in records_to_insert:
+						self.report_not_imported(failed_rec, f"Error: batch insert failed: {e}")
 
 			if progress_callback:
 				progress_callback(

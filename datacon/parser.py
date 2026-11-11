@@ -488,6 +488,8 @@ class JobCardParser:
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),
+						"line": metadata.get("line"),
+						"join_date": metadata.get("join_date"),
 						"status": status,
 						"raw_date": raw_date,
 					})
@@ -506,6 +508,8 @@ class JobCardParser:
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),
+						"line": metadata.get("line"),
+						"join_date": metadata.get("join_date"),
 						"status": status,
 						"raw_date": raw_date,
 					})
@@ -526,6 +530,8 @@ class JobCardParser:
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),
+						"line": metadata.get("line"),
+						"join_date": metadata.get("join_date"),
 						"status": status,
 						"raw_date": raw_date,
 					})
@@ -546,6 +552,8 @@ class JobCardParser:
 						"employee_name": metadata.get("employee_name"),
 						"business_unit": metadata.get("business_unit"),
 						"jobtitle": metadata.get("jobtitle"),
+						"line": metadata.get("line"),
+						"join_date": metadata.get("join_date"),
 						"status": status,
 						"raw_date": raw_date,
 					})

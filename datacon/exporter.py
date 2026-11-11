@@ -295,3 +295,128 @@ class CheckinExporter:
 			self.file_row_counts.append(rows_in_current_file)
 
 		return created_files, total_count
+
+
+NOT_IMPORTED_HEADERS = [
+	"Employee ID",
+	"Employee Name (PDF)",
+	"Log Type",
+	"Time",
+	"Location / Device ID",
+	"Remarks",
+	"Reason",
+]
+
+
+class NotImportedPunchWriter:
+	"""Writes the punches a direct import failed to insert to Excel, one row each with the reason.
+
+	Duplicates are not written: those checkins are already in the database.
+
+	Rows are streamed to a write-only workbook as they are rejected, so a large import does not
+	hold them in memory. A file is started only once the first punch is rejected, and a new part
+	is started every `batch_size` rows to stay under Excel's row limit.
+	"""
+
+	def __init__(self, output_base_path: str, batch_size: int = 1000000):
+		self.root, ext = os.path.splitext(output_base_path)
+		self.ext = ext or ".xlsx"
+		self.batch_size = min(batch_size or 1000000, 1000000)
+		self.file_paths = []
+		self.file_row_counts = []
+		self.total_rows = 0
+		self._wb = None
+		self._ws = None
+
+	def _start_part(self):
+		self._wb = openpyxl.Workbook(write_only=True)
+		self._ws = self._wb.create_sheet(title="Not Imported")
+		self._ws.append(NOT_IMPORTED_HEADERS)
+		self.file_row_counts.append(0)
+
+	def _save_part(self):
+		path = f"{self.root}_part{len(self.file_row_counts)}{self.ext}"
+		self._wb.save(path)
+		self.file_paths.append(path)
+		self._wb = self._ws = None
+
+	def add(self, record: Dict[str, Any], reason: str):
+		if self._wb is None:
+			self._start_part()
+		elif self.file_row_counts[-1] >= self.batch_size:
+			self._save_part()
+			self._start_part()
+
+		self._ws.append([
+			record.get("employee") or record.get("employee_id") or "",
+			record.get("employee_name") or "",
+			record.get("log_type") or "",
+			format_datetime_system(record.get("time") or ""),
+			record.get("device_id") or "",
+			record.get("remarks") or "",
+			reason,
+		])
+		self.file_row_counts[-1] += 1
+		self.total_rows += 1
+
+	def close(self) -> List[str]:
+		"""Saves the last part and returns every file written. A single part drops the _part1 suffix."""
+		if self._wb is not None:
+			self._save_part()
+		if len(self.file_paths) == 1:
+			single = f"{self.root}{self.ext}"
+			os.replace(self.file_paths[0], single)
+			self.file_paths[0] = single
+		return self.file_paths
+
+
+MISSING_EMPLOYEE_HEADERS = [
+	"Employee ID",
+	"Employee Name (PDF)",
+	"Department (PDF)",
+	"Designation (PDF)",
+	"Line (PDF)",
+	"Join Date (PDF)",
+	"Punches Not Imported",
+	"First Punch",
+	"Last Punch",
+]
+
+
+def write_missing_employees_file(output_path: str, unknown_employee_details: Dict[str, Dict[str, Any]]) -> int:
+	"""Writes the employees a direct import could not find, with what the PDF says about them.
+
+	Returns the number of employees written.
+	"""
+	wb = openpyxl.Workbook(write_only=True)
+	ws = wb.create_sheet(title="Missing Employees")
+	ws.append(MISSING_EMPLOYEE_HEADERS)
+	for d in sorted(unknown_employee_details.values(), key=lambda d: d["employee"]):
+		ws.append([
+			d["employee"],
+			d["employee_name"],
+			d["department"],
+			d["designation"],
+			d["line"],
+			format_date_system(d["join_date"]) if d["join_date"] else "",
+			d["punches"],
+			format_datetime_system(d["first_punch"]),
+			format_datetime_system(d["last_punch"]),
+		])
+	wb.save(output_path)
+	return len(unknown_employee_details)
+
+
+def write_missing_master_file(output_path: str, doctype: str, rows: List[Dict[str, Any]]) -> int:
+	"""Writes the values of one master (Department, Designation ...) named in the PDF that do not
+	exist on the site, with how many of the missing employees use each.
+
+	Returns the number of values written.
+	"""
+	wb = openpyxl.Workbook(write_only=True)
+	ws = wb.create_sheet(title=f"Missing {doctype}s"[:31])
+	ws.append([doctype, "Employees Using It"])
+	for row in rows:
+		ws.append([row["value"], len(row["employees"])])
+	wb.save(output_path)
+	return len(rows)
