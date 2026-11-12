@@ -53,7 +53,7 @@ class IntegrationTestDataConverter(IntegrationTestCase):
 
 	def test_timeout_follows_row_count(self):
 		with patch(f"{MODULE}.get_seconds_per_row", return_value=0.01):
-			# 1,000 pages x 62 rows = 62,000 rows x 0.01 s x 3 + 300 = 2,160 s
+			# 62,000 rows x 0.01 s x 3 + 300 = 2,160 s
 			self.assertEqual(dc.get_conversion_timeout(62_000, "Direct Import to Database"), 2160)
 			# Small files still get the floor of 10 minutes
 			self.assertEqual(dc.get_conversion_timeout(62, "Excel (.xlsx)"), dc.MIN_TIMEOUT_SECONDS)
@@ -92,7 +92,7 @@ class IntegrationTestDataConverter(IntegrationTestCase):
 		self.assertEqual(kwargs["queue"], "long")
 		self.assertEqual(kwargs["job_id"], f"data_converter::{doc.name}")
 		self.assertEqual(kwargs["timeout"], dc.MIN_TIMEOUT_SECONDS)
-		self.assertEqual(result, {"total_pages": 3, "estimated_rows": 186, "timeout": dc.MIN_TIMEOUT_SECONDS})
+		self.assertEqual(result, {"total_pages": 3, "estimated_rows": 300, "timeout": dc.MIN_TIMEOUT_SECONDS})
 		doc.reload()
 		self.assertEqual((doc.status, doc.total_pages), ("Queued", 3))
 

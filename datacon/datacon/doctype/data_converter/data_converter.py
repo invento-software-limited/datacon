@@ -68,8 +68,8 @@ DEFAULT_CHECKIN_COLUMNS = [
 UPLOAD_NAME_MARKER = ".datacon_folder_name"
 
 
-# A job card page is one employee's month: about 31 daily rows, or about 2 punches a day as checkins
-ESTIMATED_ROWS_PER_PAGE = {"As in PDF": 31, "Employee Checkin": 62}
+# A job card page is one employee's month: about 31 daily rows, or about 100 punches as checkins (measured on Shangu job cards)
+ESTIMATED_ROWS_PER_PAGE = {"As in PDF": 31, "Employee Checkin": 100}
 # Seconds per row used until finished runs give a measured rate
 DEFAULT_SECONDS_PER_ROW = {"import": 0.01, "file": 0.005}
 TIMEOUT_SAFETY_FACTOR = 3
@@ -300,7 +300,7 @@ class DataConverter(Document):
 			frappe.throw(_("Please provide a valid uploaded PDF or server file/folder path."))
 
 		total_pages = count_pdf_pages(self.get_target_pdf_list(input_path))
-		estimated_rows = total_pages * ESTIMATED_ROWS_PER_PAGE.get(self.data_format, 62)
+		estimated_rows = total_pages * ESTIMATED_ROWS_PER_PAGE.get(self.data_format, 100)
 		timeout = get_conversion_timeout(estimated_rows, self.export_format)
 
 		self.db_set(
@@ -647,8 +647,16 @@ class DataConverter(Document):
 					# Periodic database update (every 3 seconds) for persistence across reloads
 					if now - last_db_save_time > 3.0:
 						last_db_save_time = now
-						self.db_set("current_page", global_page_count, update_modified=False)
-						self.db_set("progress_percent", pct, update_modified=False)
+						# Rows too, or a reloaded form shows 0 rows until the job ends
+						self.db_set(
+							{
+								"current_page": global_page_count,
+								"progress_percent": pct,
+								"total_records": total_records_count,
+								"unique_employees": len(unique_employees),
+							},
+							update_modified=False,
+						)
 						frappe.db.commit()
 
 				return _cb
