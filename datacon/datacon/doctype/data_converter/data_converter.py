@@ -14,6 +14,7 @@ from frappe import _
 from frappe.core.doctype.file.utils import get_content_hash
 from frappe.model.document import Document
 from frappe.utils import now_datetime
+from frappe.utils.background_jobs import is_job_enqueued
 
 
 def reload_datacon_modules():
@@ -65,6 +66,55 @@ DEFAULT_CHECKIN_COLUMNS = [
 # Hidden file in an uploaded folder holding the name the folder had on the user's computer. The
 # server folder can be "<name>-1" when that name was taken, but downloads use the original name.
 UPLOAD_NAME_MARKER = ".datacon_folder_name"
+
+
+# A job card page is one employee's month: about 31 daily rows, or about 2 punches a day as checkins
+ESTIMATED_ROWS_PER_PAGE = {"As in PDF": 31, "Employee Checkin": 62}
+# Seconds per row used until finished runs give a measured rate
+DEFAULT_SECONDS_PER_ROW = {"import": 0.01, "file": 0.005}
+TIMEOUT_SAFETY_FACTOR = 3
+# Time for worker start, page counting, attaching outputs and the ZIP
+TIMEOUT_FIXED_SECONDS = 300
+MIN_TIMEOUT_SECONDS = 600
+MAX_TIMEOUT_SECONDS = 24 * 60 * 60
+
+
+def count_pdf_pages(pdf_paths: list[str]) -> int:
+	"""Counts pages without reading them. PDFs that cannot be opened count as none; the job reports them."""
+	total = 0
+	for path in pdf_paths:
+		try:
+			with pymupdf.open(path) as pdf:
+				total += len(pdf)
+		except Exception:
+			continue
+	return total
+
+
+def get_seconds_per_row(export_format: str | None) -> float:
+	"""Slowest of the default rate and the rate measured on recent finished runs of the same kind."""
+	is_import = export_format == "Direct Import to Database"
+	default = DEFAULT_SECONDS_PER_ROW["import" if is_import else "file"]
+	runs = frappe.get_all(
+		"Data Converter",
+		filters={
+			"status": "Completed",
+			"total_records": (">", 0),
+			"time_taken": (">", 0),
+			"export_format": ("=" if is_import else "!=", "Direct Import to Database"),
+		},
+		fields=["time_taken", "total_records"],
+		order_by="modified desc",
+		limit=20,
+	)
+	measured = [r.time_taken / r.total_records for r in runs]
+	return max([default, *measured])
+
+
+def get_conversion_timeout(estimated_rows: int, export_format: str | None) -> int:
+	"""Job timeout in seconds, sized to the rows the PDFs are expected to hold."""
+	seconds = estimated_rows * get_seconds_per_row(export_format) * TIMEOUT_SAFETY_FACTOR + TIMEOUT_FIXED_SECONDS
+	return int(min(MAX_TIMEOUT_SECONDS, max(MIN_TIMEOUT_SECONDS, seconds)))
 
 
 def get_folder_display_name(folder_path: str) -> str:
@@ -119,6 +169,12 @@ def get_folder_upload_root() -> str:
 
 class DataConverter(Document):
 	def validate(self):
+		# A new record has not been converted yet, even when it was copied from one that was
+		if self.is_new() and self.status in ("Queued", "Processing"):
+			self.status = "Draft"
+			self.progress_percent = 0
+			self.current_page = 0
+
 		if not self.title:
 			if self.pdf_file:
 				self.title = os.path.splitext(os.path.basename(self.pdf_file))[0]
@@ -230,7 +286,11 @@ class DataConverter(Document):
 
 	@frappe.whitelist()
 	def start_conversion(self):
-		"""Whitelisted controller method invoked by Form primary action button."""
+		"""Queues the conversion in a background worker. Every size runs there, so a web request never times out."""
+		# A job that was stopped without updating the status must not block a new run
+		if self.status in ("Queued", "Processing") and is_job_enqueued(self.get_job_id()):
+			frappe.throw(_("This conversion is already {0}. Wait for it to finish.").format(_(self.status)))
+
 		# Background jobs reload the document, so unsaved column choices must be stored first
 		self.save()
 		self.validate_export_columns()
@@ -239,24 +299,37 @@ class DataConverter(Document):
 		if not input_path or not os.path.exists(input_path):
 			frappe.throw(_("Please provide a valid uploaded PDF or server file/folder path."))
 
-		is_dir = os.path.isdir(input_path)
-		file_size_mb = os.path.getsize(input_path) / (1024 * 1024) if not is_dir else 100
+		total_pages = count_pdf_pages(self.get_target_pdf_list(input_path))
+		estimated_rows = total_pages * ESTIMATED_ROWS_PER_PAGE.get(self.data_format, 62)
+		timeout = get_conversion_timeout(estimated_rows, self.export_format)
 
-		# Queue in background worker if file > 5MB or if directory
-		if file_size_mb > 5 or is_dir:
-			self.db_set("status", "Queued")
-			self.db_set("progress_percent", 0)
-			self.db_set("current_page", 0)
-			frappe.enqueue(
-				"datacon.datacon.doctype.data_converter.data_converter.execute_conversion_task",
-				queue="long",
-				timeout=7200,
-				data_converter_doc=self.name,
-			)
-			frappe.msgprint(_("Job queued in background worker. Live progress will be displayed."))
-		else:
-			self.run_conversion_process()
-			frappe.msgprint(_("Conversion completed successfully!"))
+		self.db_set(
+			{
+				"status": "Queued",
+				"progress_percent": 0,
+				"current_page": 0,
+				"total_pages": total_pages,
+				"log_summary": (
+					f"Queued for the background worker.\n"
+					f"Pages: {total_pages:,}\n"
+					f"Estimated Rows: {estimated_rows:,}\n"
+					f"Job Timeout: {timeout:,} seconds"
+				),
+			}
+		)
+		frappe.enqueue(
+			"datacon.datacon.doctype.data_converter.data_converter.execute_conversion_task",
+			queue="long",
+			timeout=timeout,
+			job_id=self.get_job_id(),
+			deduplicate=True,
+			enqueue_after_commit=True,
+			data_converter_doc=self.name,
+		)
+		return {"total_pages": total_pages, "estimated_rows": estimated_rows, "timeout": timeout}
+
+	def get_job_id(self) -> str:
+		return f"data_converter::{self.name}"
 
 	def get_resolved_input_path(self) -> str | None:
 		if self.server_file_path and os.path.exists(self.server_file_path.strip()):
@@ -544,7 +617,6 @@ class DataConverter(Document):
 			created_output_files = []
 			last_publish_time = 0
 			last_db_save_time = 0
-			user_to_notify = self.owner or frappe.session.user
 
 			def make_progress_callback(pdf_filename):
 				def _cb(page_idx, file_pages, metadata):
@@ -568,7 +640,8 @@ class DataConverter(Document):
 								"employee": metadata.get("employee_id") or "",
 								"status": "Processing",
 							},
-							user=user_to_notify,
+							doctype=self.doctype,
+							docname=self.name,
 						)
 
 					# Periodic database update (every 3 seconds) for persistence across reloads
@@ -766,7 +839,8 @@ class DataConverter(Document):
 			frappe.publish_realtime(
 				"data_converter_completed",
 				{"docname": self.name, "total_records": total_records_count, "primary_file": primary_url},
-				user=user_to_notify,
+				doctype=self.doctype,
+				docname=self.name,
 			)
 
 		except Exception as e:

@@ -398,6 +398,14 @@ frappe.ui.form.on("Data Converter", {
 	},
 
 	refresh(frm) {
+		// A timer started for another record must not reload this one
+		clearTimeout(frm._poll_timer);
+
+		// An unsaved record has no job yet, so it cannot be reloaded from the server
+		if (frm.is_new() && ["Queued", "Processing"].includes(frm.doc.status)) {
+			frm.doc.status = "Draft";
+		}
+
 		// Render initial data preview if file is present and not currently converting
 		if (frm.doc.status !== "Processing") {
 			render_data_preview(frm);
@@ -414,25 +422,14 @@ frappe.ui.form.on("Data Converter", {
 			const rec = frm.doc.total_records || 0;
 			render_conversion_progress(frm, frm._max_progress_pct, null, cur, tot, rec);
 
-			// Safety fallback polling: ONLY poll if WebSocket events have been silent for > 8 seconds
-			clearTimeout(frm._poll_timer);
-			frm._poll_timer = setTimeout(() => {
-				const now = Date.now();
-				if ((frm.doc.status === "Processing" || frm.doc.status === "Queued") && (!frm._last_realtime_ts || (now - frm._last_realtime_ts > 8000))) {
-					frm.reload_doc();
-				}
-			}, 6000);
+			// Fallback when websocket events stop: reload after 8 silent seconds, and keep checking until the job ends
+			schedule_status_poll(frm, 6000);
 		} else if (frm.doc.status === "Queued") {
 			frm.dashboard.set_headline_alert(
 				__("Job is queued in background worker. Waiting for worker to start..."),
 				"yellow"
 			);
-			clearTimeout(frm._poll_timer);
-			frm._poll_timer = setTimeout(() => {
-				if (frm.doc.status === "Queued") {
-					frm.reload_doc();
-				}
-			}, 3000);
+			schedule_status_poll(frm, 3000);
 		} else if (frm.doc.status === "Completed") {
 			hide_conversion_progress(frm);
 
@@ -463,20 +460,7 @@ frappe.ui.form.on("Data Converter", {
 			frm.page.clear_primary_action();
 
 			frm.add_custom_button(__("Re-run Conversion"), () => {
-				frappe.confirm(__("Re-run conversion for this document?"), () => {
-					frm._max_progress_pct = 0;
-					frm._max_current_page = 0;
-					frm._max_records = 0;
-					frm._last_realtime_ts = Date.now();
-					frm.dashboard.clear_headline();
-					render_conversion_progress(frm, 0, null, 0, frm.doc.total_pages || 100, 0);
-					frappe.call({
-						method: "start_conversion",
-						doc: frm.doc,
-						freeze: false,
-						callback: function () { frm.reload_doc(); }
-					});
-				});
+				frappe.confirm(__("Re-run conversion for this document?"), () => start_conversion_job(frm));
 			});
 		} else if (!frm.is_new() && frm.doc.status !== "Processing" && frm.doc.status !== "Queued") {
 			frm.page.set_primary_action(__("Start Conversion"), () => {
@@ -490,22 +474,15 @@ frappe.ui.form.on("Data Converter", {
 						frm.doc.title || frm.doc.name,
 						frm.doc.data_format || "Employee Checkin"
 					]),
-					() => {
-						frm._max_progress_pct = 0;
-						frm._max_current_page = 0;
-						frm._max_records = 0;
-						frm._last_realtime_ts = Date.now();
-						frm.dashboard.clear_headline();
-						render_conversion_progress(frm, 0, null, 0, frm.doc.total_pages || 100, 0);
-						frappe.call({
-							method: "start_conversion",
-							doc: frm.doc,
-							freeze: false,
-							callback: function () { frm.reload_doc(); },
-							error: function () { frm.reload_doc(); }
-						});
-					}
+					() => start_conversion_job(frm)
 				);
+			});
+		}
+
+		// The worker may have been stopped before it could mark the record; the server refuses while the job is alive
+		if (!frm.is_new() && ["Queued", "Processing"].includes(frm.doc.status)) {
+			frm.add_custom_button(__("Start Again"), () => {
+				frappe.confirm(__("Start this conversion again? Use this only when the job has stopped."), () => start_conversion_job(frm));
 			});
 		}
 
@@ -513,9 +490,11 @@ frappe.ui.form.on("Data Converter", {
 			render_data_preview(frm);
 		});
 
-		frm.add_custom_button(__("Refresh Status"), () => {
-			frm.reload_doc();
-		});
+		if (!frm.is_new()) {
+			frm.add_custom_button(__("Refresh Status"), () => {
+				frm.reload_doc();
+			});
+		}
 
 		// Folder selection options
 		frm.add_custom_button(__("Browse Server Folder"), () => {
@@ -552,6 +531,55 @@ frappe.ui.form.on("Data Converter", {
 		}
 	}
 });
+
+function start_conversion_job(frm) {
+	frm._max_progress_pct = 0;
+	frm._max_current_page = 0;
+	frm._max_records = 0;
+	frm._last_realtime_ts = Date.now();
+	frm.dashboard.clear_headline();
+	render_conversion_progress(frm, 0, null, 0, frm.doc.total_pages || 100, 0);
+	frappe.call({
+		method: "start_conversion",
+		doc: frm.doc,
+		freeze: false,
+		callback: function (r) {
+			const job = r.message || {};
+			frappe.show_alert({
+				message: __("Queued in the background: {0} pages, about {1} rows. Time limit {2} minutes.", [
+					(job.total_pages || 0).toLocaleString(),
+					(job.estimated_rows || 0).toLocaleString(),
+					Math.ceil((job.timeout || 0) / 60)
+				]),
+				indicator: "blue"
+			}, 7);
+			frm.reload_doc();
+		},
+		error: function () {
+			hide_conversion_progress(frm);
+			frm.reload_doc();
+		}
+	});
+}
+
+// Reloads a queued or running record until the job ends. Live websocket events skip the reload.
+function schedule_status_poll(frm, delay) {
+	clearTimeout(frm._poll_timer);
+	const polled_name = frm.doc.name;
+	frm._poll_timer = setTimeout(() => {
+		// Stop when the user has left this record; opening it again starts a new poll
+		const route = frappe.get_route() || [];
+		const still_here = frm.doc.name === polled_name && !frm.is_new()
+			&& route[0] === "Form" && route[2] === polled_name;
+		if (!still_here || !["Queued", "Processing"].includes(frm.doc.status)) return;
+		const silent = !frm._last_realtime_ts || Date.now() - frm._last_realtime_ts > 8000;
+		if (frm.doc.status === "Queued" || silent) {
+			frm.reload_doc();
+		} else {
+			schedule_status_poll(frm, delay);
+		}
+	}, delay);
+}
 
 function download_all_files_zip(frm) {
 	if (!frm.doc || !frm.doc.name) {

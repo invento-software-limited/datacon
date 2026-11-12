@@ -77,6 +77,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Status",
+   "no_copy": 1,
    "options": "Draft\nQueued\nProcessing\nCompleted\nFailed",
    "read_only": 1
   },
@@ -206,18 +207,21 @@
    "fieldtype": "Percent",
    "in_list_view": 1,
    "label": "Progress",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "current_page",
    "fieldtype": "Int",
    "label": "Current Page",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "report_date",
    "fieldtype": "Data",
    "label": "Extracted Report Date",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -225,6 +229,7 @@
    "fieldtype": "Int",
    "in_list_view": 1,
    "label": "Total Pages Processed",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -232,6 +237,7 @@
    "fieldtype": "Int",
    "in_list_view": 1,
    "label": "Total Checkins Extracted",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -242,18 +248,21 @@
    "fieldname": "unique_employees",
    "fieldtype": "Int",
    "label": "Distinct Employees",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "time_taken",
    "fieldtype": "Float",
    "label": "Time Taken (Seconds)",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "files_skipped",
    "fieldtype": "Int",
    "label": "Unreadable PDFs Skipped",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -262,6 +271,7 @@
    "fieldtype": "Attach",
    "in_list_view": 1,
    "label": "Primary Output File",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -274,12 +284,14 @@
    "fieldname": "punches_processed",
    "fieldtype": "Int",
    "label": "Total Punches Processed",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "punches_inserted",
    "fieldtype": "Int",
    "label": "Inserted",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -290,18 +302,21 @@
    "fieldname": "punches_skipped_duplicate",
    "fieldtype": "Int",
    "label": "Skipped Duplicates",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "punches_skipped_employee",
    "fieldtype": "Int",
    "label": "Skipped Employee Not Found",
+   "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "punches_failed",
    "fieldtype": "Int",
    "label": "Errors",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -334,6 +349,7 @@
    "fieldname": "log_summary",
    "fieldtype": "Small Text",
    "label": "Execution Summary",
+   "no_copy": 1,
    "read_only": 1
   },
   {
@@ -347,7 +363,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-11 16:43:22.957921",
+ "modified": "2026-11-12 16:20:33.097704",
  "modified_by": "Administrator",
  "module": "DataCon",
  "name": "Data Converter",
