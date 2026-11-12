@@ -117,6 +117,37 @@ def get_conversion_timeout(estimated_rows: int, export_format: str | None) -> in
 	return int(min(MAX_TIMEOUT_SECONDS, max(MIN_TIMEOUT_SECONDS, seconds)))
 
 
+def get_company_first_name(company: str | None) -> str:
+	"""First word of the company name, e.g. "Shangu" for "Shangu Garments Ltd."."""
+	if not company:
+		return ""
+	company_name = frappe.get_cached_value("Company", company, "company_name") or company
+	words = company_name.split()
+	return words[0].strip(".,;:") if words else ""
+
+
+def get_source_name(pdf_file: str | None, server_file_path: str | None) -> str:
+	"""The uploaded file's name, or the server file or folder name as the user knows it, without ".pdf"."""
+	path = (server_file_path or "").strip()
+	if path:
+		if os.path.isdir(path):
+			return get_folder_display_name(path)
+		return os.path.splitext(os.path.basename(path.rstrip("/\\")))[0]
+	if pdf_file:
+		# The uploaded name, without the suffix Frappe adds when a file name is taken
+		file_name = frappe.db.get_value("File", {"file_url": pdf_file}, "file_name") or os.path.basename(pdf_file)
+		return os.path.splitext(file_name)[0]
+	return ""
+
+
+def build_title(company, pdf_file, server_file_path, with_source_only: bool = False) -> str:
+	"""Company first name + file or folder name. Empty without a file or folder when `with_source_only`."""
+	source = get_source_name(pdf_file, server_file_path)
+	if with_source_only and not source:
+		return ""
+	return " ".join(part for part in (get_company_first_name(company), source) if part)
+
+
 def get_folder_display_name(folder_path: str) -> str:
 	"""The name of a folder as the user knows it: the uploaded name if recorded, else its own."""
 	marker = os.path.join(folder_path, UPLOAD_NAME_MARKER)
@@ -175,18 +206,7 @@ class DataConverter(Document):
 			self.progress_percent = 0
 			self.current_page = 0
 
-		if not self.title:
-			if self.pdf_file:
-				self.title = os.path.splitext(os.path.basename(self.pdf_file))[0]
-			elif self.server_file_path:
-				path = self.server_file_path.strip()
-				self.title = (
-					get_folder_display_name(path)
-					if os.path.isdir(path)
-					else os.path.basename(path.rstrip("/\\"))
-				)
-			else:
-				self.title = f"Data Conversion {now_datetime().strftime('%Y-%m-%d %H:%M')}"
+		self.set_title()
 
 		if not self.data_format:
 			self.data_format = "Employee Checkin"
@@ -200,6 +220,21 @@ class DataConverter(Document):
 		# Populate default columns child table if empty
 		if not self.columns:
 			self.populate_default_columns()
+
+	def set_title(self):
+		"""Company first name + file or folder name. A title the user typed is kept; one that was
+		made from the old company, file or folder follows the new ones."""
+		auto_title = build_title(self.company, self.pdf_file, self.server_file_path, with_source_only=True)
+		before = self.get_doc_before_save()
+		earlier_auto_titles = set()
+		if before:
+			earlier_auto_titles = {
+				build_title(before.company, before.pdf_file, before.server_file_path, with_source_only=True),
+				# Titles from before the company was added to them
+				build_title(None, before.pdf_file, before.server_file_path, with_source_only=True),
+			}
+		if not self.title or self.title in earlier_auto_titles:
+			self.title = auto_title or f"Data Conversion {now_datetime().strftime('%Y-%m-%d %H:%M')}"
 
 	@frappe.whitelist()
 	def populate_default_columns(self):

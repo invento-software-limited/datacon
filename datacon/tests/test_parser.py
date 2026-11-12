@@ -979,7 +979,11 @@ class TestDataConParser(IntegrationTestCase):
 			export_format="CSV (.csv)",
 			file_name_prefix="Corporate",
 		)
-		self.assertEqual(converter.title, "Attendance Record")
+		# The uploaded name, not "Attendance Record-1", after the company's first name
+		from datacon.datacon.doctype.data_converter.data_converter import get_company_first_name
+
+		expected_title = " ".join(filter(None, [get_company_first_name(converter.company), "Attendance Record"]))
+		self.assertEqual(converter.title, expected_title)
 		download_output_files_zip(converter.name)
 		self.assertEqual(frappe.response["filename"], "Corporate_Attendance Record.zip")
 		import io

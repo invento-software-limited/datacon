@@ -63,7 +63,7 @@
    "reqd": 1
   },
   {
-   "description": "Descriptive title (e.g. Farseeing Job Card - Sep 2026)",
+   "description": "Company first name + file or folder name, e.g. Shangu JANUARY-25. Type your own to keep it.",
    "fieldname": "title",
    "fieldtype": "Data",
    "in_list_view": 1,
@@ -363,7 +363,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-12 16:20:33.097704",
+ "modified": "2026-11-12 17:12:38.465926",
  "modified_by": "Administrator",
  "module": "DataCon",
  "name": "Data Converter",

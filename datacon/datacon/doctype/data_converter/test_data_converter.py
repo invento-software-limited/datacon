@@ -101,3 +101,39 @@ class IntegrationTestDataConverter(IntegrationTestCase):
 		doc.db_set("status", "Processing")
 		with patch(f"{MODULE}.is_job_enqueued", return_value=True), self.assertRaises(frappe.ValidationError):
 			doc.start_conversion()
+
+
+class IntegrationTestDataConverterNaming(IntegrationTestCase):
+	def setUp(self):
+		self.company = frappe.get_all("Company", pluck="name", limit=1)[0]
+		self.first_name = frappe.db.get_value("Company", self.company, "company_name").split()[0].strip(".,;:")
+
+	def make(self, **values):
+		return frappe.get_doc({"doctype": "Data Converter", "company": self.company, **values}).insert()
+
+	def test_title_and_name_are_company_first_name_and_file_name(self):
+		pdf = make_pdf(1)  # .../job_card.pdf
+		doc = self.make(server_file_path=pdf)
+		self.assertEqual(doc.title, f"{self.first_name} job_card")
+		# Only the title changes; the record keeps its series name
+		self.assertTrue(doc.name.startswith("DCON-"))
+
+	def test_folder_name_is_used_for_a_folder(self):
+		folder = os.path.dirname(make_pdf(1))
+		doc = self.make(server_file_path=folder)
+		self.assertEqual(doc.title, f"{self.first_name} {os.path.basename(folder)}")
+
+	def test_no_file_yet_gets_a_dated_title(self):
+		doc = self.make()
+		self.assertTrue(doc.title.startswith("Data Conversion "))
+
+	def test_typed_title_is_kept_and_auto_title_follows_the_file(self):
+		doc = self.make(server_file_path=make_pdf(1), title="March payroll punches")
+		self.assertEqual(doc.title, "March payroll punches")
+
+		auto = self.make(server_file_path=make_pdf(1))
+		new_pdf = os.path.join(os.path.dirname(make_pdf(1)), "FEBRUARY-25.pdf")
+		os.rename(os.path.join(os.path.dirname(new_pdf), "job_card.pdf"), new_pdf)
+		auto.server_file_path = new_pdf
+		auto.save()
+		self.assertEqual(auto.title, f"{self.first_name} FEBRUARY-25")
