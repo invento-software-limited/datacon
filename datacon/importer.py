@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Set, Tuple
 import frappe
 from frappe.utils import get_datetime, now_datetime
+from datacon.naming import BulkNamer
 from datacon.parser import JobCardParser, normalize_datetime
 
 
@@ -27,6 +28,7 @@ class BulkCheckinImporter:
 		on_not_imported: Optional[Callable[[Dict[str, Any], str], None]] = None,
 	):
 		self.chunk_size = chunk_size
+		self.namer = BulkNamer("Employee Checkin")
 		# Called with (punch, reason) for every punch that failed. Duplicates are already in the
 		# database, so they are not reported.
 		self.on_not_imported = on_not_imported
@@ -276,10 +278,8 @@ class BulkCheckinImporter:
 				existing_pairs.add((emp, t))
 				records_to_insert.append(rec)
 
-				# Generate unique name
-				docname = frappe.generate_hash(length=10)
+				# The name is added once the batch is known, so the series is reserved in one step
 				rows_to_insert.append((
-					docname,
 					now_str,
 					now_str,
 					self.user,
@@ -297,6 +297,12 @@ class BulkCheckinImporter:
 
 			if rows_to_insert:
 				try:
+					# Same names the DocType gives, e.g. EMP-CKIN-11-2026-007279, not random hashes
+					names = self.namer.get_names([
+						{"employee": rec["employee"], "time": rec["time"], "log_type": rec.get("log_type")}
+						for rec in records_to_insert
+					])
+					rows_to_insert = [(name, *row) for name, row in zip(names, rows_to_insert)]
 					frappe.db.bulk_insert("Employee Checkin", fields, rows_to_insert)
 					frappe.db.commit()
 					self.stats["inserted"] += len(rows_to_insert)
